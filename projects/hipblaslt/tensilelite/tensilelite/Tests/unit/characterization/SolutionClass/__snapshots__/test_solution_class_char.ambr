@@ -118,6 +118,7 @@
       'ExtraMiLatencyLeft',
       'ForceDisableShadowInit',
       'ForceUnrollSubIter',
+      'FusedA2ATransport',
       'GlobalReadPerMfma',
       'GlobalReadVectorWidthA',
       'GlobalReadVectorWidthB',

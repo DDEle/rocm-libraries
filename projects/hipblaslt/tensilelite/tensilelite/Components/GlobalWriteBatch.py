@@ -3733,6 +3733,56 @@ class GlobalWriteBatchWriter:
     kw.sgprPool.checkIn(rowSgprs)
     direct.coldBlocks.append(cold)
 
+  def _fusedA2ABandCounterAddr(self, module, addrSgpr, baseLo, baseHi, dstRankSgpr, tmpSgpr):
+    """addrSgpr pair = base + (dst_rank*FusedTokenTiles + WorkGroup1)*4. Clobbers tmpSgpr."""
+    module.add(SMulI32(dst=sgpr(tmpSgpr), src0=sgpr(dstRankSgpr), src1=sgpr("FusedTokenTiles"),
+                       comment="dst_rank * tokenTiles"))
+    module.add(SAddU32(dst=sgpr(tmpSgpr), src0=sgpr(tmpSgpr), src1=sgpr("WorkGroup1"),
+                       comment="counter index = dst_rank*tokenTiles + j (j = WorkGroup1)"))
+    module.add(SLShiftLeftB32(dst=sgpr(tmpSgpr), src=sgpr(tmpSgpr), shiftHex=2,
+                              comment="* 4 (u32 counter byte offset)"))
+    module.add(SAddU32(dst=sgpr(addrSgpr), src0=baseLo, src1=sgpr(tmpSgpr),
+                       comment="counter[dst_rank][j] lo = counter_ptr + (dst_rank*tokenTiles+j)*4"))
+    module.add(SAddCU32(dst=sgpr(addrSgpr + 1), src0=baseHi, src1=0,
+                        comment="counter[dst_rank][j] hi (carry)"))
+
+  def _emitFusedA2ASignalView(self, module: Module):
+    """FusedA2ATransport=View: wave 0 lane 0 of every PUSH work-group adds 1 to
+    sig[dst_rank*tokenTiles + j] at FusedCounterPtr + FUSED_A2A_VIEW_SIG_OFFSET.
+    The LOCAL pass emits nothing."""
+    kw = self.parentWriter
+    mode = kw.states.fusedA2ADispatchMode
+    if mode == "LOCAL":
+      return
+    assert mode == "PUSH", mode
+    from .Signature import FUSED_A2A_VIEW_SIG_OFFSET
+    module.addComment2("fused-A2A SignalView: sig[dst_rank*tokenTiles + j] += 1")
+    afterLabel = Label(kw.labels.getNameInc("fusedA2A_signal_after"),
+                       "fused-A2A: after SignalView")
+    module.add(self.getEdgeMovInstType()(EXEC(), -1, "fused-A2A: full exec before wave-0 election"))
+    module.add(SWaitCnt(vscnt=0, comment="fused-A2A: wait this wave's D stores"))
+    module.add(SBarrier(comment="fused-A2A: join all waves"))
+    self._emitFusedA2AWave0Election(module, afterLabel.getLabelName())
+
+    dstRankSgpr = kw.sgprPool.checkOut(1, tag="fusedA2A_svDstRank", preventOverflow=False)
+    tmpSgpr     = kw.sgprPool.checkOut(2, tag="fusedA2A_svTmp", preventOverflow=False)
+    sigAddrSgpr = kw.sgprPool.checkOutAligned(2, 2, tag="fusedA2A_svSigAddr", preventOverflow=False)
+    emitFusedA2ADstRankScan(module, kw, dstRankSgpr, "FusedNShard", tmpSgpr)
+    self._fusedA2ABandCounterAddr(module, sigAddrSgpr, sgpr("FusedCounterPtr"), sgpr("FusedCounterPtr+1"),
+                                  dstRankSgpr, tmpSgpr)
+    module.add(SMovB32(dst=sgpr(tmpSgpr), src=-1, comment="SDATA in = wrap limit 0xFFFFFFFF"))
+    module.add(SAtomicInc(dst=sgpr(tmpSgpr), base=sgpr(sigAddrSgpr, 2),
+                          soffset=hex(FUSED_A2A_VIEW_SIG_OFFSET),
+                          smem=SMEMModifiers(glc=True),
+                          comment="sig[dst_rank*tokenTiles + j] += 1"))
+    module.add(SWaitCnt(kmcnt=0, comment="fused-A2A: wait sig atomic return"))
+    kw.sgprPool.checkIn(sigAddrSgpr)
+    kw.sgprPool.checkIn(tmpSgpr)
+    kw.sgprPool.checkIn(dstRankSgpr)
+
+    module.add(afterLabel)
+    module.add(self.getEdgeMovInstType()(EXEC(), -1, "fused-A2A: restore full exec after single-lane handshake"))
+
   def _emitFusedA2AHandshake(self, module: Module, dstRankSgpr=None):
     """Emit the once-per-WG cross-card handshake for PUSH work-groups: wait for
     this WG's stores, elect one lane, bump the per-(dst_rank, token-tile) counter,
@@ -3742,6 +3792,9 @@ class GlobalWriteBatchWriter:
 
     dstRankSgpr: an SGPR already holding dst_rank, with FusedPeerGroupPtr at its
     peer group (FusedA2ADirect.takeDstRank), checked in here; None scans for it."""
+    if self.kernel["FusedA2ATransport"] == "View":
+      self._emitFusedA2ASignalView(module)
+      return
     kw = self.parentWriter
     module.addComment2("fused-A2A cross-card handshake: counter election + SDMA packet submit + DRAIN")
 

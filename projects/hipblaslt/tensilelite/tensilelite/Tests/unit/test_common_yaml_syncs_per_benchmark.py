@@ -92,6 +92,14 @@ _SYNCSPERBENCHMARK_OPT_OUTS = {
         "runs LibraryLogic, which picks winners from timed results",
     ),
     SyncsPerBenchmarkOptOut(
+        "common/comm/gfx950/a2a_gemm_view_verify.yaml",
+        "--fused-a2a-verify checks every launch of the benchmark loop",
+    ),
+    SyncsPerBenchmarkOptOut(
+        "common/comm/gfx950/fused_a2a_view_verify.yaml",
+        "--fused-a2a-verify checks every launch of the benchmark loop",
+    ),
+    SyncsPerBenchmarkOptOut(
         "common/comm/gfx950/split_m_shared_b_gfx950.yaml",
         "validates D after back-to-back joined split launches, run only in the sync loop",
     ),

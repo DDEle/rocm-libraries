@@ -261,6 +261,7 @@ namespace TensileLite
                 iot::mapOptional(io, "TDMFuse", s.TDMFuse);
                 iot::mapOptional(io, "Multicast", s.Multicast);
                 iot::mapOptional(io, "a2aSubRounds", s.a2aSubRounds);
+                iot::mapOptional(io, "a2aPeerGroups", s.a2aPeerGroups);
                 iot::mapOptional(io, "fusedA2ATransport", s.fusedA2ATransport);
             }
 

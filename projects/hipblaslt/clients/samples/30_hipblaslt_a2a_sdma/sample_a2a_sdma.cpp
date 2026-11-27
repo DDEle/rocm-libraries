@@ -317,8 +317,23 @@ namespace
             }
         }
 
+        int pci[kWorld][3] = {};
+        for(uint32_t j = 0; j < kWorld; ++j)
+        {
+            CHECK_HIP(hipDeviceGetAttribute(&pci[j][0], hipDeviceAttributePciDomainId, int(j)));
+            CHECK_HIP(hipDeviceGetAttribute(&pci[j][1], hipDeviceAttributePciBusId, int(j)));
+            CHECK_HIP(hipDeviceGetAttribute(&pci[j][2], hipDeviceAttributePciDeviceId, int(j)));
+        }
+        hipblasLtPeerRelation_t relation[kWorld] = {};
+        for(uint32_t j = 0; j < kWorld; ++j)
+            relation[j] = j == rank ? HIPBLASLT_PEER_SELF
+                          : std::memcmp(pci[j], pci[rank], sizeof(pci[j])) == 0
+                              ? HIPBLASLT_PEER_SAME_CARD
+                              : HIPBLASLT_PEER_SAME_NODE;
+
         CHECK_LT(hipblasLtCreate(&self.handle));
-        CHECK_LT(hipblasLtSetDeviceComm(self.handle, rank, kWorld, kChannels, self.flagPtrs));
+        CHECK_LT(
+            hipblasLtSetDeviceComm(self.handle, rank, kWorld, kChannels, self.flagPtrs, relation));
 
         auto& fused = handles.fused;
         CHECK_LT(hipblasLtFusionCreate(&fused));

@@ -526,8 +526,27 @@ namespace hipblaslt_bench
 
         if(!exchange_ipc_pointers(env, *res.rendezvous, res.dFlags, res.flagPtrs))
             return false;
-        CHECK_LT_RC(
-            hipblasLtSetDeviceComm(res.handle, env.rank, env.world, kCommChannels, res.flagPtrs));
+
+        int mine[3] = {};
+        CHECK_HIP_RC(
+            hipDeviceGetAttribute(&mine[0], hipDeviceAttributePciDomainId, env.local_rank));
+        CHECK_HIP_RC(hipDeviceGetAttribute(&mine[1], hipDeviceAttributePciBusId, env.local_rank));
+        CHECK_HIP_RC(
+            hipDeviceGetAttribute(&mine[2], hipDeviceAttributePciDeviceId, env.local_rank));
+        int peerPci[HIPBLASLT_DEVICE_COMM_MAX_WORLD][3] = {};
+        if(res.rendezvous->allgather(mine, peerPci, sizeof(mine)) != HIPBLAS_STATUS_SUCCESS)
+        {
+            hipblaslt_cerr << "error: allgather of the PCI addresses failed\n";
+            return false;
+        }
+        hipblasLtPeerRelation_t relation[HIPBLASLT_DEVICE_COMM_MAX_WORLD] = {};
+        for(uint32_t j = 0; j < env.world; ++j)
+            relation[j] = j == env.rank ? HIPBLASLT_PEER_SELF
+                          : std::memcmp(peerPci[j], mine, sizeof(mine)) == 0
+                              ? HIPBLASLT_PEER_SAME_CARD
+                              : HIPBLASLT_PEER_SAME_NODE;
+        CHECK_LT_RC(hipblasLtSetDeviceComm(
+            res.handle, env.rank, env.world, kCommChannels, res.flagPtrs, relation));
 
         const bool a2aGemm = res.collective == Collective::A2AGemm;
         if(a2aGemm)

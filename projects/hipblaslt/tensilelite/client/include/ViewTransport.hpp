@@ -780,18 +780,25 @@ namespace TensileLite
         }
 
         // The host arm's queues for the launch at `epoch`, with `error` read before it:
-        // viewPublishEntry of every queue through store; then per queue viewResetFlag and
+        // viewPublishEntry of every queue through release; then per queue viewResetFlag and
         // viewBookUnitFree when it fits, else viewBookSkipped; then viewArmQueue of every
         // queue that fits. Returns the error bits to set.
-        template <uint32_t Faults = VIEW_DEBUG_COPY_FAULTS, typename Add, typename Store>
-        __host__ inline uint32_t viewArmHostQueues(
-            ViewArmArgs const& a, uint32_t epoch, uint32_t error, Add&& add, Store&& store)
+        template <uint32_t Faults = VIEW_DEBUG_COPY_FAULTS,
+                  typename Add,
+                  typename Store,
+                  typename Release>
+        __host__ inline uint32_t viewArmHostQueues(ViewArmArgs const& a,
+                                                   uint32_t           epoch,
+                                                   uint32_t           error,
+                                                   Add&&              add,
+                                                   Store&&            store,
+                                                   Release&&          release)
         {
             const bool halted = viewArmHalted(error);
             bool       fits[FUSED_A2A_MAX_RANKS];
             uint32_t   bits = 0;
             for(uint32_t q = 0; q < a.numQueues; q++)
-                viewPublishEntry(a, q, epoch, store);
+                viewPublishEntry(a, q, epoch, release);
             for(uint32_t q = 0; q < a.numQueues; q++)
             {
                 const uint32_t stuck = viewResetFlag(a, q, store);

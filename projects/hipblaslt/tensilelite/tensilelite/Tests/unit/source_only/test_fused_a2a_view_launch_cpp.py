@@ -240,7 +240,7 @@ def test_arm_kernel_books_halted_and_skipped_queues():
         host,
         "HIP_CHECK_EXC(hipStreamSynchronize(stream));",
         "uint32_t&error=header[FUSED_A2A_VIEW_ERROR_OFFSET/sizeof(uint32_t)];"
-        "error|=viewArmHostQueues(a,epoch,error,addOnDevice,storeOnDevice);"
+        "error|=viewArmHostQueues(a,epoch,error,addOnHost,viewStore32,viewRelease32);"
         "viewAdvance(a,epoch,header);",
     )
 

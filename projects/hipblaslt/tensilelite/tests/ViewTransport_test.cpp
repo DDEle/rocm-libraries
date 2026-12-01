@@ -3606,7 +3606,7 @@ TEST(ViewTransport, HostArmBooksAsTheDeviceArm)
                         hostEv.push_back({'w', viewAddress(p), v});
                     };
                     const uint32_t hostBits
-                        = viewArmHostQueues(host, epoch, error, hostAdd, hostStore);
+                        = viewArmHostQueues(host, epoch, error, hostAdd, hostStore, hostStore);
 
                     auto devAdd = [&](uint32_t* p, uint32_t v) {
                         devEv.push_back({'a', viewAddress(p), v});
@@ -3654,7 +3654,8 @@ TEST(ViewTransport, HostArmBooksAsTheDeviceArm)
         a             = withTail(a);
         auto qs       = attachEvery(a, 0);
         Adds adds, stores;
-        EXPECT_EQ(viewArmHostQueues(a, 0, 0, recordTo(adds), recordTo(stores)), 0u);
+        EXPECT_EQ(viewArmHostQueues(a, 0, 0, recordTo(adds), recordTo(stores), recordTo(stores)),
+                  0u);
         Adds want;
         if(blocks == 0)
             want = {{viewAddress(a.queues[0].pulled), 1u}, {viewAddress(a.queues[1].pulled), 1u}};

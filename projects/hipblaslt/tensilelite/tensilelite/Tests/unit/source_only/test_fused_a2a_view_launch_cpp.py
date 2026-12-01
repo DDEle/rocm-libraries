@@ -113,6 +113,10 @@ def test_error_path_releases_every_tail_before_a_bounded_sync():
     )
     first_sync = catch.index("hipDeviceSynchronize")
     assert catch.index("viewReleaseTailHost") < first_sync
+    assert (
+        '("fused-a2a-view-release",po::value<int>()->default_value(VIEW_RELEASE_HOST_STORE),'
+        in main
+    )
     vt = _read("src/ViewTransport.cpp")
     release = _squash(_block(vt, "bool viewReleaseTailHost("))
     _in_order(

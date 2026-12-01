@@ -912,8 +912,7 @@ TEST(ViewTransport, GemmA2AArmStoresNothingAndWritesTheSameChain)
         EXPECT_TRUE(stores.empty());
         auto const chain = build(g, 1, epoch);
         ASSERT_EQ(chain.size(),
-                  2 * (VIEW_POLL_DWORDS + VIEW_COPY_DWORDS + VIEW_ATOMIC_DWORDS)
-                      + VIEW_ATOMIC_DWORDS);
+                  2 * (VIEW_POLL_DWORDS + VIEW_COPY_DWORDS) + 2 * VIEW_ATOMIC_DWORDS);
         EXPECT_EQ(gq.wptr, 464 + chain.size() * 4);
         EXPECT_EQ(
             std::vector<uint32_t>(gq.ring.begin() + 116, gq.ring.begin() + 116 + chain.size()),
@@ -928,8 +927,7 @@ TEST(ViewTransport, GemmA2APollThresholdsFollowTheEpoch)
     {
         auto const r = build(gemmA2AArgs(), 1, epoch);
         ASSERT_EQ(r.size(),
-                  2 * (VIEW_POLL_DWORDS + VIEW_COPY_DWORDS + VIEW_ATOMIC_DWORDS)
-                      + VIEW_ATOMIC_DWORDS);
+                  2 * (VIEW_POLL_DWORDS + VIEW_COPY_DWORDS) + 2 * VIEW_ATOMIC_DWORDS);
         const uint32_t ref = epoch == 0 ? 2 : 4;
         size_t         at  = 0;
         for(uint32_t j = 0; j < 2; j++)
@@ -946,9 +944,9 @@ TEST(ViewTransport, GemmA2APollThresholdsFollowTheEpoch)
                        32,
                        j ? 255 : 256);
             at += VIEW_COPY_DWORDS;
-            expectAtomic(r, at, kFlag, 1);
-            at += VIEW_ATOMIC_DWORDS;
         }
+        expectAtomic(r, at, kFlag, 2);
+        at += VIEW_ATOMIC_DWORDS;
         expectAtomic(r, at, kView + FUSED_A2A_VIEW_OUTBOUND_OFFSET, 1);
     }
 }
@@ -1357,8 +1355,8 @@ TEST(ViewTransport, DebugBitsZeroKeepTheBuilderBytes)
     const std::vector<std::pair<std::vector<uint32_t>, std::pair<size_t, uint64_t>>> cases
         = {{build(a, 0, 0), {210, 0xabac02f7ed9f5213ull}},
            {build(a, 1, 7), {210, 0x9897dc5c36713cfbull}},
-           {build(g, 0, 5), {62, 0xb2abe52fd03dbb4full}},
-           {build(g, 1, 5), {62, 0x50ae60652e042a97ull}}};
+           {build(g, 0, 5), {54, 0xaacf81df8281ce5aull}},
+           {build(g, 1, 5), {54, 0xa0b81a3093e9635eull}}};
     for(auto const& [ring, want] : cases)
     {
         EXPECT_EQ(ring.size(), want.first);
@@ -3071,8 +3069,8 @@ TEST(ViewTransport, ReadinessOffKeepsTheStep1Bytes)
     const std::vector<std::pair<std::vector<uint32_t>, std::pair<size_t, uint64_t>>> cases
         = {{build(a, 0, 0), {210, 0xabac02f7ed9f5213ull}},
            {build(a, 1, 7), {210, 0x9897dc5c36713cfbull}},
-           {build(g, 0, 5), {62, 0xb2abe52fd03dbb4full}},
-           {build(g, 1, 5), {62, 0x50ae60652e042a97ull}}};
+           {build(g, 0, 5), {54, 0xaacf81df8281ce5aull}},
+           {build(g, 1, 5), {54, 0xa0b81a3093e9635eull}}};
     for(auto const& [ring, want] : cases)
     {
         EXPECT_EQ(ring.size(), want.first);
@@ -3080,8 +3078,8 @@ TEST(ViewTransport, ReadinessOffKeepsTheStep1Bytes)
     }
     a.debug = g.debug = 0;
     EXPECT_NE(fnv1a(build(a, 0, 0)), 0xabac02f7ed9f5213ull);
-    EXPECT_NE(fnv1a(build(g, 1, 5)), 0x50ae60652e042a97ull);
-    EXPECT_EQ(fnv1a(build(g, 0, 5)), 0xb2abe52fd03dbb4full);
+    EXPECT_NE(fnv1a(build(g, 1, 5)), 0xa0b81a3093e9635eull);
+    EXPECT_EQ(fnv1a(build(g, 0, 5)), 0xaacf81df8281ce5aull);
 }
 
 // VIEW_DEBUG_DELAY_CHAIN: queue 0 of delayRank gets delayCopies COPYs from delayScratch to

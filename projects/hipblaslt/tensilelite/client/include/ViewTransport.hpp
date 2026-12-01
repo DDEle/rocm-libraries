@@ -503,7 +503,9 @@ namespace TensileLite
         // viewPulled's ATOMIC(+1) directly precedes the last ATOMIC; under VIEW_DEBUG_DELAY_CHAIN
         // queue 0 of a.delayRank puts a.delayCopies COPYs from delayScratch to delayScratch +
         // srcBlockStride, with the last unit's geometry, before the last unit's COPY.
-        // GemmA2A: no POLL under VIEW_DEBUG_NO_POLL.
+        // GemmA2A: for tile j = 0..T-1, a POLL of sig[q * T + j] (none under VIEW_DEBUG_NO_POLL)
+        // and the COPY of tile j; then one ATOMIC(+T) on the flag and one ATOMIC(+1) on own
+        // outbound.
         // The bits of VIEW_DEBUG_COPY_FAULTS in both a.debug and Faults change queue 0's first COPY.
         template <uint32_t Faults = VIEW_DEBUG_COPY_FAULTS>
         __host__ __device__ inline void
@@ -614,8 +616,8 @@ namespace TensileLite
                 copy(qa.srcBase + j * a.srcBlockStride,
                      qa.dstBase + j * a.dstBlockStride,
                      viewRectY(a, j));
-                viewPutAtomic(w, flag, 1u);
             }
+            viewPutAtomic(w, flag, a.tokenBlocks);
             putHeld();
             viewPutAtomic(
                 w, viewAddress(a.view + FUSED_A2A_VIEW_OUTBOUND_OFFSET / sizeof(uint32_t)), 1u);

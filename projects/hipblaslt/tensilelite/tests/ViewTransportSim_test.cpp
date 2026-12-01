@@ -172,6 +172,9 @@ namespace
         uint32_t deadLaunch = 0;
         bool     deadThrows = true; // the host throws at the dead rank's first site
         bool     hostArm    = false; // arms through viewArmHostQueues; book-only stays viewArmThread
+        // host arm: its writes into another rank's view block are synchronous copies, which
+        // wait until that rank's stream is idle
+        bool hostCopies = false;
 
         bool gemmA2A() const
         {
@@ -190,7 +193,8 @@ namespace
               << features << " S" << subRounds << " c" << coalesce << " k" << peerGroups << " L"
               << launches << " slots" << slots << " ring" << ringDwords << " debug" << debug
               << " e0 " << epoch0 << (barrier ? " barrier" : "") << (produceB ? "" : " static-B")
-              << " mutant " << mutantName(mutant) << (hostArm ? " host-arm" : "");
+              << " mutant " << mutantName(mutant) << (hostArm ? " host-arm" : "")
+              << (hostCopies ? " host-copies" : "");
             if(ringFullRank >= 0)
                 o << " ring-full " << ringFullRank << ":" << ringFullQueue << "@" << ringFullLaunch;
             if(spuriousRank >= 0)
@@ -284,6 +288,7 @@ namespace
             tile.assign(W, 0);
             armed.assign(W, 0);
             dead.assign(W, 0);
+            hostBlockedOn.assign(W, -1);
             segs.assign(W * nq, std::deque<Seg>());
             buildOps();
         }
@@ -435,6 +440,7 @@ namespace
             vec(recvTag);
             vec(producedEnd);
             vec(consumed);
+            vec(hostBlockedOn);
             mix(&releasePending, sizeof(releasePending));
             return h;
         }
@@ -477,6 +483,8 @@ namespace
         std::vector<std::vector<Op>> ops;
         std::vector<uint32_t>        pc, tile, armed;
         std::vector<uint8_t>         phase, dead;
+        // the rank whose stream the host arm waits for; -1: none
+        std::vector<int32_t>         hostBlockedOn;
         std::vector<std::deque<Seg>> segs;
         std::vector<int64_t>         bTag, bProducing, bufTag, dTag, recvTag, producedEnd, consumed;
         bool                         releasePending = false;
@@ -795,7 +803,8 @@ namespace
                     word(r, q, at++) = v;
         }
 
-        void arm(uint32_t r, uint32_t launch, bool bookOnly)
+        // False when the host arm blocks: its writes are undone and hostBlockedOn[r] is set.
+        bool arm(uint32_t r, uint32_t launch, bool bookOnly)
         {
             ViewArmArgs    a     = args(r, launch);
             const uint32_t epoch = header(r, FUSED_A2A_VIEW_EPOCH_OFFSET);
@@ -824,7 +833,34 @@ namespace
             for(uint32_t q = 0; q < nq; q++)
                 lo[q] = qptr[r][q][1] / 4;
             if(sc.hostArm && !bookOnly)
-                bits = viewArmHostQueues(a, epoch, error, add, store);
+            {
+                struct Blocked
+                {
+                    int32_t rank;
+                };
+                auto copied = [&](auto& write) {
+                    return [&](uint32_t* p, uint32_t v) {
+                        const int32_t x = ownerOf(p);
+                        if(sc.hostCopies && x >= 0 && x != (int32_t)r
+                           && !streamIdleFor((uint32_t)x, launch))
+                            throw Blocked{x};
+                        write(p, v);
+                    };
+                };
+                const std::vector<uint8_t> saved(arena().base, arena().base + arena().used);
+                try
+                {
+                    bits = viewArmHostQueues(
+                        a, epoch, error, copied(add), copied(store), copied(release));
+                }
+                catch(Blocked const& b)
+                {
+                    std::memcpy(arena().base, saved.data(), saved.size());
+                    hostBlockedOn[r] = b.rank;
+                    return false;
+                }
+                hostBlockedOn[r] = -1;
+            }
             else
                 for(uint32_t q = 0; q < nq; q++)
                     bits |= viewArmThread(a, q, epoch, error, bookOnly, add, store, release);
@@ -840,6 +876,7 @@ namespace
             errorWord(r) |= bits | (bookOnly ? VIEW_ERROR_ABORTED : 0u);
             viewAdvance(a, epoch, block[r]);
             armed[r]++;
+            return true;
         }
 
         bool flagsComplete(uint32_t r, uint32_t launch) const
@@ -871,6 +908,39 @@ namespace
             return viewWaitDone(a, epoch);
         }
 
+        // The rank whose view block holds p, or -1.
+        int32_t ownerOf(uint32_t const* p) const
+        {
+            for(uint32_t x = 0; x < W; x++)
+                if(p >= block[x] && p < block[x] + blockWords)
+                    return (int32_t)x;
+            return -1;
+        }
+
+        // Whether rank x's stream holds no op the host enqueued before its arm of `launch`.
+        bool streamIdleFor(uint32_t x, uint32_t launch) const
+        {
+            if(dead[x])
+                return false;
+            if(pc[x] >= ops[x].size())
+                return true;
+            const Op op = ops[x][pc[x]];
+            return op.kind == OpKind::Arm || op.launch > launch;
+        }
+
+        // Host arm: one host thread arms the ranks in order within a launch, and waits while
+        // hostBlockedOn[r]'s stream is busy.
+        bool hostArmAllows(uint32_t r, uint32_t launch) const
+        {
+            if(!sc.hostArm)
+                return true;
+            for(uint32_t x = 0; x < W; x++)
+                if(x != r && !dead[x] && pc[x] < ops[x].size()
+                   && armed[x] < launch + (x < r ? 1u : 0u))
+                    return false;
+            return hostBlockedOn[r] < 0 || streamIdleFor((uint32_t)hostBlockedOn[r], launch);
+        }
+
         bool barrierAllows(Op const& op) const
         {
             if(!sc.barrier)
@@ -897,8 +967,9 @@ namespace
             switch(op.kind)
             {
             case OpKind::ProduceStart:
-            case OpKind::Arm:
                 return barrierAllows(op);
+            case OpKind::Arm:
+                return barrierAllows(op) && hostArmAllows(r, op.launch);
             case OpKind::Gemm:
                 return sc.gemmA2A() || flagsComplete(r, op.launch);
             case OpKind::Wait:
@@ -974,8 +1045,8 @@ namespace
                 return;
             case OpKind::Arm:
             case OpKind::BookOnly:
-                arm(r, e, op.kind == OpKind::BookOnly);
-                done(r);
+                if(arm(r, e, op.kind == OpKind::BookOnly))
+                    done(r);
                 return;
             case OpKind::Gemm:
                 if(sc.gemmA2A())
@@ -1633,6 +1704,41 @@ TEST(ViewTransportSim, HostArmKeepsEveryInvariant)
                         }
             }
     std::cout << "SIM_HOST_ARM runs=" << runs << std::endl;
+}
+
+// The host arm with hostCopies, A2AGemm W2-4: with the head POLLs no schedule finishes; under
+// VIEW_DEBUG_NO_READY every schedule finishes and drains.
+TEST(ViewTransportSim, HostArmCopiesStallOnTheHeadPoll)
+{
+    uint64_t runs = 0;
+    for(uint32_t w : {2u, 3u, 4u})
+        for(int debug : {0,
+                         VIEW_DEBUG_NO_EXITWAIT,
+                         VIEW_DEBUG_NO_READY,
+                         VIEW_DEBUG_NO_READY | VIEW_DEBUG_NO_EXITWAIT})
+        {
+            Scenario sc;
+            sc.world      = w;
+            sc.blocks     = 3;
+            sc.launches   = 4;
+            sc.debug      = debug;
+            sc.hostArm    = true;
+            sc.hostCopies = true;
+            for(Policy p : kPolicies)
+                for(uint64_t seed = 0; seed < seedsPerConfig() / 4 + 1; seed++)
+                {
+                    const Outcome o = runOnce(sc, p, seed);
+                    runs++;
+                    if((debug & VIEW_DEBUG_NO_READY) != 0)
+                        ASSERT_TRUE(o.complete && o.drained)
+                            << sc.name() << " policy " << (int)p << " seed " << seed << ": "
+                            << describe(o);
+                    else
+                        ASSERT_FALSE(o.complete) << sc.name() << " policy " << (int)p << " seed "
+                                                 << seed << ": " << describe(o);
+                }
+        }
+    std::cout << "SIM_HOST_COPIES runs=" << runs << std::endl;
 }
 
 // A2AGemm throws (W4 check:3:5 and start:3:5, W8 stop:7:5, every site of W2 at launches 0 and

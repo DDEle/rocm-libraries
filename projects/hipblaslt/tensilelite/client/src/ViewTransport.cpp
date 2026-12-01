@@ -158,20 +158,13 @@ namespace TensileLite
                                         hipMemcpyHostToDevice));
             }
 
-            void addOnDevice(uint32_t* p, uint32_t addend)
+            void addOnHost(uint32_t* p, uint32_t addend)
             {
-                uint32_t v = 0;
-                HIP_CHECK_EXC(hipMemcpy(&v, p, sizeof(v), hipMemcpyDeviceToHost));
-                v += addend;
-                HIP_CHECK_EXC(hipMemcpy(p, &v, sizeof(v), hipMemcpyHostToDevice));
+                viewStore32(p, viewLoad32(p) + addend);
             }
 
-            void storeOnDevice(uint32_t* p, uint32_t value)
-            {
-                HIP_CHECK_EXC(hipMemcpy(p, &value, sizeof(value), hipMemcpyHostToDevice));
-            }
-
-            // viewArmHostQueues and viewAdvance on the header, after synchronizing `stream`.
+            // viewArmHostQueues with CPU loads and stores, and viewAdvance on the header, after
+            // synchronizing `stream`.
             void viewArmHost(ViewArmArgs const& a, hipStream_t stream)
             {
                 HIP_CHECK_EXC(hipStreamSynchronize(stream));
@@ -179,7 +172,7 @@ namespace TensileLite
                 HIP_CHECK_EXC(hipMemcpy(header, a.view, sizeof(header), hipMemcpyDeviceToHost));
                 const uint32_t epoch = header[FUSED_A2A_VIEW_EPOCH_OFFSET / sizeof(uint32_t)];
                 uint32_t&      error = header[FUSED_A2A_VIEW_ERROR_OFFSET / sizeof(uint32_t)];
-                error |= viewArmHostQueues(a, epoch, error, addOnDevice, storeOnDevice);
+                error |= viewArmHostQueues(a, epoch, error, addOnHost, viewStore32, viewRelease32);
                 viewAdvance(a, epoch, header);
                 copyToDevice(a.view,
                              header,

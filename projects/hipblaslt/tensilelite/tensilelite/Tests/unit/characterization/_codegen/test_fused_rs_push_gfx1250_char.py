@@ -60,8 +60,8 @@ def _check_copies(where, world, launch):
 
 
 def _check_queues(where, world, launch, wait):
-    """FusedRSWait 0, 1: the band COPYs, then +1 to the owner's flag slot and +1 to the outbound counter.
-    FusedRSWait 2: each band COPY followed by +(1 << band in the segment) to the owner's flag slot, then +1 to
+    """FusedRSWait 0: the band COPYs, then +1 to the owner's flag slot and +1 to the outbound counter.
+    FusedRSWait 1: each band COPY followed by +(1 << band in the segment) to the owner's flag slot, then +1 to
     the outbound counter."""
     band_rows = world.k.mt1 * world.k.ck
     for r in range(world.w):
@@ -72,7 +72,7 @@ def _check_queues(where, world, launch, wait):
                 continue
             at = f"{where}: queue {(r, j)}"
             assert q[-1] == ("ATOMIC", world.outbound(r), 1), f"{at} ends {q[-1]}"
-            if wait != 2:
+            if wait == 0:
                 assert [p[0] for p in q] == ["COPY"] * world.seg_bands + ["ATOMIC"] * 2, at
                 assert q[-2] == ("ATOMIC", world.flags(j) + 4 * r, 1), f"{at} tail {q[-2]}"
                 continue
@@ -104,7 +104,7 @@ def _check_counters(where, world, launch):
         assert world.mem.get(addr, 0) == 0, f"{where}: counter {addr:#x} left at {world.mem[addr]}"
 
 
-@pytest.mark.parametrize("wait", [0, 1, 2])
+@pytest.mark.parametrize("wait", [0, 1])
 @pytest.mark.parametrize("cluster_dim", _CLUSTERS)
 def test_fused_rs_gfx1250_push(cluster_dim, wait):
     for base, k in _kernels(cluster_dim, wait):
@@ -119,7 +119,7 @@ def test_fused_rs_gfx1250_push(cluster_dim, wait):
                     _check_counters(where, world, launch)
 
 
-@pytest.mark.parametrize("wait", [0, 1, 2])
+@pytest.mark.parametrize("wait", [0, 1])
 @pytest.mark.parametrize("cluster_dim", _CLUSTERS)
 def test_fused_rs_gfx1250_store_passes(cluster_dim, wait):
     for base, k in _kernels(cluster_dim, wait):

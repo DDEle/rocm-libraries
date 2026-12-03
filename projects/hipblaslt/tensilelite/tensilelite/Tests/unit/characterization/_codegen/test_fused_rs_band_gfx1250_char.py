@@ -1,6 +1,6 @@
 # Copyright Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
-"""gfx1250 fused GEMM+RS (FusedA2A: GemmRS) per-band arrival (FusedRSWait=2) characterization.
+"""gfx1250 fused GEMM+RS (FusedA2A: GemmRS) per-band arrival (FusedRSWait=1) characterization.
 
 Runs the emitted handshake of every work-group of every rank (fused_rs_launch) for several world sizes,
 cluster shapes and bands per segment, and checks the band ATOMIC behind each band COPY, the flag slots DRAIN
@@ -30,7 +30,7 @@ _BAND_LANE = "fused-RS: the band ATOMIC lane"
 _RESERVE = "WrapIntoRing(cur) + size"
 
 
-def _kernels(cluster_dim, wait=2):
+def _kernels(cluster_dim, wait=1):
     results = L.emit(cluster_dim, wait)
     assert results and all(err == 0 for _b, _s, err in results)
     return [(base, L.Kernel(src, cluster_dim)) for base, src, _err in results]
@@ -51,7 +51,7 @@ def _world(k, world_size, seg_bands, start=0):
 def _check_launch(where, world, launch):
     w, full = world.w, (1 << world.seg_bands) - 1
     _check_copies(where, world, launch)
-    _check_queues(where, world, launch, 2)
+    _check_queues(where, world, launch, 1)
     _check_counters(where, world, launch)
     for r in range(w):
         found = launch.inbound.get(r)
@@ -164,11 +164,10 @@ def _block(k, start, end):
 
 @pytest.mark.parametrize("cluster_dim", _CLUSTERS)
 def test_fused_rs_gfx1250_band_code(cluster_dim):
-    for wait in (0, 1):
-        for base, k in _kernels(cluster_dim, wait):
-            sizes = Counter(int(code.split(",")[-1]) for code, c in k.lines if c == _RESERVE)
-            assert sizes == {52: len(k.gates), 64: len(k.gates)}, f"Kernel {base!r}: reservations {sizes}"
-            assert not [c for _code, c in k.lines if c == _BAND_LANE], f"Kernel {base!r}: band ATOMIC"
+    for base, k in _kernels(cluster_dim, 0):
+        sizes = Counter(int(code.split(",")[-1]) for code, c in k.lines if c == _RESERVE)
+        assert sizes == {52: len(k.gates), 64: len(k.gates)}, f"Kernel {base!r}: reservations {sizes}"
+        assert not [c for _code, c in k.lines if c == _BAND_LANE], f"Kernel {base!r}: band ATOMIC"
     for base, k in _kernels(cluster_dim):
         assert_assembles(k.src, base)
         sizes = Counter(int(code.split(",")[-1]) for code, c in k.lines if c == _RESERVE)

@@ -239,7 +239,7 @@ def emitFusedRSGate(module, recvLabelName):
 FUSED_RS_POLL_SLEEP = 16
 
 def fusedRSRecvAdds(kernel):
-  """True where the GemmRS RECV pass adds the receive slots: FusedRSWait 1 or 2, D-writing (GSU=1) store trees."""
+  """True where the GemmRS RECV pass adds the receive slots: FusedRSWait 1, D-writing (GSU=1) store trees."""
   return kernel["ProblemType"]["FusedA2A"] == "GemmRS" and kernel["FusedRSWait"] != 0 \
     and kernel["GlobalSplitU"] == 1
 
@@ -314,15 +314,15 @@ def fusedRSBandBit(module, dst, bandS, rankS):
   module.add(SBfmB32(dst=sgpr(dst), src0=1, src1=sgpr(dst), comment="fused-RS: band bit"))
 
 def emitFusedRSRecvWait(module, kw):
-  """FusedA2A=GemmRS FusedRSWait 1 or 2 RECV wait, once before a store code tree. A RECV work-group
+  """FusedA2A=GemmRS FusedRSWait 1 RECV wait, once before a store code tree. A RECV work-group
   (FusedRSDst < 0) loads FusedMyRank, FusedW and FusedRSRecvDelta = peer_<myRank>_bufPtr - AddressD -
   myRank*segN*M*2 bytes; with W > 1, wave 0 polls this card's flag block (one lane per other source,
-  system scope) until every slot reads 1 (FusedRSWait=2: has the bit of the work-group's band), invalidates
+  system scope) until every slot has the bit of the work-group's band, invalidates
   to system scope and reads the flags again, and every wave passes a barrier. Returns the SGPR pairs
   (FusedMyRank, FusedW) and FusedRSRecvDelta."""
   from .Signature import fusedA2AKernArgLayout
   assert kw.states.kernel["WavefrontSize"] == 32, "FusedA2A=GemmRS RECV wait builds a wave32 EXEC mask"
-  assert kw.states.kernel["FusedRSWait"] in (1, 2), kw.states.kernel["FusedRSWait"]
+  assert kw.states.kernel["FusedRSWait"] == 1, kw.states.kernel["FusedRSWait"]
   layout = fusedA2AKernArgLayout()
   fusedBase = kw.states.fusedA2AKernArgBase
   endLabel = Label(kw.labels.getNameInc("fusedRS_recv_wait_end"), "")
@@ -356,10 +356,8 @@ def emitFusedRSRecvWait(module, kw):
   module.add(SCmpEQU32(src0=sgpr(tmp), src1=0, comment="fused-RS: wave 0?"))
   module.add(SCBranchSCC0(labelName=syncLabel.getLabelName(), comment="fused-RS: other waves -> barrier"))
   fusedRSOtherSourcesExec(module, tmp, rankW)
-  want = None
-  if kw.states.kernel["FusedRSWait"] == 2:
-    want = tmp
-    fusedRSBandBit(module, want, fusedRSBand(module, tmp + 1, kw.states.kernel["ClusterDim"][1]), rankW)
+  want = tmp
+  fusedRSBandBit(module, want, fusedRSBand(module, tmp + 1, kw.states.kernel["ClusterDim"][1]), rankW)
   vOff = kw.vgprPool.checkOut(1, tag="fusedRS_recvPollOff")
   vVal = kw.vgprPool.checkOut(1, tag="fusedRS_recvPollVal")
   module.add(pollLabel)
@@ -3480,7 +3478,7 @@ class GlobalWriteBatchWriter:
     gfx1250   = kw.states.version[:2] == (12, 5)
     pkt       = SdmaPacketEmitter(gfx1250=gfx1250)
     ring      = SdmaRingEmitter(groupImm=fusedBase + layout["peer_0_flagPtr"], gfx1250=gfx1250)
-    bandAtomic = self.kernel["ProblemType"]["FusedA2A"] == "GemmRS" and self.kernel["FusedRSWait"] == 2
+    bandAtomic = self.kernel["ProblemType"]["FusedA2A"] == "GemmRS" and self.kernel["FusedRSWait"] == 1
     reserveDwords = COPY_PACKET_DWORDS + (ATOMIC_PACKET_DWORDS if bandAtomic else 0)
 
     module.addComment1("fused-A2A: build + submit the SDMA COPY_SUBWIN packet")
@@ -3690,7 +3688,7 @@ class GlobalWriteBatchWriter:
 
   def _emitFusedRSBandAtomic(self, module, pkt, ring, pktBlock, ownerSgpr, myRankSgpr, flagBaseSgpr, tmpSgpr,
                              bandSgpr, pendSgpr):
-    """FusedRSWait=2: place, behind the band's COPY in its reservation, the ATOMIC adding the band's bit
+    """FusedRSWait=1: place, behind the band's COPY in its reservation, the ATOMIC adding the band's bit
     (fusedRSBandBit) to peer_flagPtr[owner][myRank]. Lane 1 builds and places it (emitPlacePacket, BLOCK REUSE).
     tmpSgpr: 2 scratch SGPRs."""
     from .SdmaPacketEmitter import ATOMIC_PACKET_DWORDS
@@ -4293,7 +4291,7 @@ class GlobalWriteBatchWriter:
     module.add(self.getEdgeMovInstType()(EXEC(), -1, "fused-A2A: restore full exec after single-lane handshake"))
 
   def _emitFusedRSRecvAdd(self, module: Module):
-    """FusedA2A=GemmRS RECV pass, FusedRSWait 1 or 2: for each source src != myRank, load the batch's elements of
+    """FusedA2A=GemmRS RECV pass, FusedRSWait 1: for each source src != myRank, load the batch's elements of
     receive slot src into elementDataRecv and add them, as FP32, to the batch's values. The slot is read
     through SrdD + FusedRSRecvDelta + src*segN*M*2 with D's address VGPRs, offsets and row steps."""
     kw = self.parentWriter
@@ -4438,7 +4436,7 @@ class GlobalWriteBatchWriter:
     kw.sgprPool.checkIn(limit2Sgpr)
     kw.sgprPool.checkIn(counter2Sgpr)
     self._emitFusedA2AQueueTailAtomics(module, "FusedRSDst", myRankSgpr, flagBaseSgpr, tmpSgpr,
-                                       peerFlag=self.kernel["FusedRSWait"] != 2)
+                                       peerFlag=self.kernel["FusedRSWait"] == 0)
     module.add(notLastLabel)
     kw.sgprPool.checkIn(flagBaseSgpr)
     kw.sgprPool.checkIn(tmpSgpr)
@@ -4468,7 +4466,7 @@ class GlobalWriteBatchWriter:
 
   def _emitFusedRSDrain(self, module: Module):
     """DRAIN, run by lane 0 of the last WG to tally; skipped when W == 1.  Inbound, regardless of
-    FusedDrain: wait until every other source's slot of this card's flag block reads 1 (FusedRSWait=2:
+    FusedDrain: wait until every other source's slot of this card's flag block reads 1 (FusedRSWait=1:
     (1 << segBands) - 1), then zero those slots.  Outbound, under DRAIN_SEND: wait until the outbound
     counter reads W - 1, then zero it.  The cursor region is cleared in every case."""
     from .Signature import (FUSED_A2A_CURSOR_BYTES, FUSED_A2A_DRAIN_SEND, FUSED_A2A_OUTBOUND_OFFSET,
@@ -4500,7 +4498,7 @@ class GlobalWriteBatchWriter:
     fusedA2ALoadFlagBaseByRank(module, self.parentWriter, flagBaseSgpr, rankWSgpr, tmpSgpr)
     fusedRSOtherSourcesExec(module, tmpSgpr, rankWSgpr)
     want = None
-    if self.kernel["FusedRSWait"] == 2:
+    if self.kernel["FusedRSWait"] == 1:
       want = tmpSgpr
       module.add(SSubU32(dst=sgpr(want), src0=32, src1=sgpr("FusedTokenTiles"), comment="fused-RS: 32 - segBands"))
       module.add(SLShiftRightB32(dst=sgpr(want), shiftHex=sgpr(want), src=-1,

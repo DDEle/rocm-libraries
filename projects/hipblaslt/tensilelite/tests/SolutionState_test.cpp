@@ -969,7 +969,7 @@ TEST(SolutionState, FusedRSWaitDefaultsToOne)
 {
     StateOptions options;
     EXPECT_EQ(build(options)->sizeMapping.fusedRSWait, 1);
-    for(int64_t wait : {0, 1, 2})
+    for(int64_t wait : {0, 1})
     {
         options.extraIntegers = {{"FusedRSWait", wait}};
         EXPECT_EQ(build(options)->sizeMapping.fusedRSWait, wait);

@@ -611,7 +611,7 @@ validParameters = { # we need to make sure this matches develop
     "A2APeerGroups": list(range(8)),
     # FusedA2A=GemmRS: 0 = store the own segment without waiting, 1 = wait for every peer's whole segment
     # and add it, 2 = wait per band.
-    "FusedRSWait": [0, 1, 2],
+    "FusedRSWait": [0, 1],
     # Load options:
     # (GRO = Global Read Offset)
     # BufferLoad=0:

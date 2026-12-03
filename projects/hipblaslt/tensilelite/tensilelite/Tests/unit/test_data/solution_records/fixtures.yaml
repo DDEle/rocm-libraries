@@ -204,6 +204,6 @@ gfx1250-streamk-cluster-gemm-rs:
     MacroTile0: 256
     MacroTile1: 128
     ClusterDim: [4, 2]
-    FusedRSWait: 2
+    FusedRSWait: 0
     ProblemType.FusedA2A: GemmRS
     ProblemType.UseBeta: false

@@ -594,7 +594,7 @@ TEST(GemmRSShape, YamlRoundTrip)
 TEST(GemmRSShape, FusedRSWaitYamlRoundTrip)
 {
     SizeMapping written;
-    written.fusedRSWait = 2;
+    written.fusedRSWait = 0;
     std::string text;
     {
         llvm::raw_string_ostream stream(text);
@@ -606,7 +606,7 @@ TEST(GemmRSShape, FusedRSWaitYamlRoundTrip)
     llvm::yaml::Input in(text);
     in >> read;
     ASSERT_FALSE(in.error()) << text;
-    EXPECT_EQ(read.fusedRSWait, 2);
+    EXPECT_EQ(read.fusedRSWait, 0);
     EXPECT_EQ(SizeMapping{}.fusedRSWait, 1);
 }
 #endif

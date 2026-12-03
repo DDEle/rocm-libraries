@@ -1,6 +1,6 @@
 # Copyright Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
-"""gfx1250 fused GEMM+RS (FusedA2A: GemmRS) RECV wait and reduce (FusedRSWait 1 and 2) characterization.
+"""gfx1250 fused GEMM+RS (FusedA2A: GemmRS) RECV wait and reduce (FusedRSWait 1) characterization.
 
 Runs every wave of one work-group (fused_rs_launch.Tile) from the start of each store code tree through
 the RECV wait, the receive-slot reduce and the D stores, against modelled flags and receive buffers, for
@@ -103,7 +103,7 @@ def _check_order(where, k, tile, world_size):
     assert not tile.unacquired, f"{where}: {len(tile.unacquired)} receive reads before global_inv retired"
 
 
-@pytest.mark.parametrize("wait", [1, 2])
+@pytest.mark.parametrize("wait", [1])
 @pytest.mark.parametrize("cluster_dim", _CLUSTERS)
 def test_fused_rs_gfx1250_recv_wait_and_reduce(cluster_dim, wait):
     rounding = {"own rounded first": 0, "sources added first": 0}
@@ -171,7 +171,7 @@ def _wait_block(k, start):
     return [(code, c) for code, c in k.lines[start:k.wait_end(start)] if code]
 
 
-@pytest.mark.parametrize("wait", [1, 2])
+@pytest.mark.parametrize("wait", [1])
 @pytest.mark.parametrize("cluster_dim", _CLUSTERS)
 def test_fused_rs_gfx1250_recv_wait_code(cluster_dim, wait):
     for base, k in _kernels(cluster_dim, 0):

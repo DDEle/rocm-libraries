@@ -5,7 +5,7 @@
 Runs the emitted store-pass gate and handshake of every work-group of every rank (fused_rs_launch),
 twice on the same memory, with the last work-group to tally on each rank a RECV or a PUSH unit, and
 checks the counter3 election, the DRAIN waits and that every flag, counter and cursor is back at
-zero for the next launch.  For FusedRSWait 1 and 2, also runs every work-group of every rank at once from the
+zero for the next launch.  For FusedRSWait 1, also runs every work-group of every rank at once from the
 RECV wait, in several orders, and checks that each rank's DRAIN follows every work-group's wait.  Also runs
 launches back to back on two rotating slots and flag channels with the ranks running ahead of each other,
 and checks that no packet lands in a slot or channel whose rank has not ended the launch before.
@@ -54,7 +54,7 @@ def _check_launch(where, world, launch, n):
             assert world.mem.get(addr, 0) == 0, f"{where}: rank {r} counter {addr:#x}"
 
 
-@pytest.mark.parametrize("wait", [0, 1, 2])
+@pytest.mark.parametrize("wait", [0, 1])
 @pytest.mark.parametrize("cluster_dim", _CLUSTERS)
 def test_fused_rs_gfx1250_handshake(cluster_dim, wait):
     for base, k in _kernels(cluster_dim, wait):
@@ -72,7 +72,7 @@ def test_fused_rs_gfx1250_handshake(cluster_dim, wait):
                                 assert launch.passes[-1][2] == "PUSH", where
 
 
-@pytest.mark.parametrize("wait", [0, 1, 2])
+@pytest.mark.parametrize("wait", [0, 1])
 def test_fused_rs_gfx1250_handshake_every_store_variant(wait):
     for base, k in _kernels((2, 2), wait) + _kernels(None, wait):
         for gate in k.gates:
@@ -81,7 +81,7 @@ def test_fused_rs_gfx1250_handshake_every_store_variant(wait):
                 _check_launch(f"Kernel {base!r} gate line {gate} last {last}", world, world.launch(last, gate), n)
 
 
-@pytest.mark.parametrize("wait", [1, 2])
+@pytest.mark.parametrize("wait", [1])
 @pytest.mark.parametrize("cluster_dim", _CLUSTERS)
 def test_fused_rs_gfx1250_handshake_with_recv_wait(cluster_dim, wait):
     for base, k in _kernels(cluster_dim, wait):
@@ -154,7 +154,7 @@ def _overlaps(launch, w, launches):
                for n in range(launches - 1) for a in range(w) for b in range(w))
 
 
-@pytest.mark.parametrize("wait", [0, 1, 2])
+@pytest.mark.parametrize("wait", [0, 1])
 @pytest.mark.parametrize("cluster_dim", [None, (2, 2)])
 def test_fused_rs_gfx1250_back_to_back_launches(cluster_dim, wait):
     launches = 4
@@ -181,7 +181,7 @@ def _alias_slot1_to_slot0(world):
             world.store64(ka + layout["peer_%d_bufPtr" % j], world.recv(j))
 
 
-@pytest.mark.parametrize("wait", [0, 1, 2])
+@pytest.mark.parametrize("wait", [0, 1])
 def test_fused_rs_gfx1250_back_to_back_launches_on_one_slot_fail(wait):
     for base, k in _kernels(None, wait):
         world = L.World(k, 2, 2, 2, 3)

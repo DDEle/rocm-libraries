@@ -53,11 +53,13 @@ POLL = "fused-RS: poll flag[lane]"
 SEND_POLL = "fused-RS: poll the outbound counter"
 FLAG_CLEAR = "fused-RS: clear flag[lane]"
 DRAIN_START = "fused-RS: W == 1?"
-RECV_WAIT = "fused-RS RECV wait: own segment?"
-RECV_WAIT_END = r"label_fusedRS_recv_wait_end\w*"
-RECV_POLL = "fused-RS RECV: poll flag[lane]"
-RECV_RELOAD = "fused-RS RECV: reload flag[lane] after global_inv"
+RECV_WAIT = "fused-RS RECV setup: own segment?"
+RECV_WAIT_END = r"label_fusedRS_recv_setup_end\w*"
+RECV_POLL = "fused-RS RECV: poll flag[src]"
+RECV_RELOAD = "fused-RS RECV: reload flag[src] after global_inv"
 RECV_LOAD = "fused-RS RECV: load slot src"
+PREPASS_DONE = r"label_fusedRS_prepass_done\w*"
+PREPASS_LOOP = ("fused-RS: i += 1", "fused-RS: W - 1", "fused-RS: i < W - 1?")
 
 M32 = 0xFFFFFFFF
 LANES = 32
@@ -177,6 +179,21 @@ class Kernel:
         """Line of the end label of the RECV wait at line `wait`."""
         return self.labels[next(m.group(0) for code, _c in self.lines[wait:]
                                 for m in [re.fullmatch(RECV_WAIT_END + ":", code)] if m)[:-1]]
+
+    def prepass_window(self, gate):
+        """(start, batches start, batches end, end) lines of the RECV prepass behind the gate at line `gate`,
+        or None when its RECV pass has none: the source loop runs from `start` to the done label at `end`;
+        strictly between the two batch lines lie the store-batch replay and, scheduled into it, the
+        PREPASS_LOOP instructions."""
+        recv = self.labels[self.lines[gate + 1][0].split()[1]]
+        after = self.labels[self.lines[recv - 1][0].split()[1]]
+        done = next((i for i in range(recv, after) if re.fullmatch(PREPASS_DONE + ":", self.lines[i][0])), None)
+        if done is None:
+            return None
+        at = lambda comment, lo: next(i for i in range(lo, done) if self.lines[i][1] == comment)
+        start = at("fused-RS: i = 0", recv)
+        first = at("fused-RS: D's limit and flags", start)
+        return start, first, at("fused-RS: next source", first), done
 
     def passes(self, gate):
         """(PUSH lines, RECV lines) of the two store passes behind the gate at line `gate`."""
@@ -402,17 +419,22 @@ class World:
         wait_end = None if wait is None else k.wait_end(wait)
         wg = (reg["s[sgprWorkGroup0]"], reg["s[sgprWorkGroup1]"])
         recv_label = k.lines[gate + 1][0].split()[1]
+        window = k.prepass_window(gate) if wait is not None else None
+        ready_at = window[3] if window else k.labels[recv_label]
         steps = 0
         started = False
         while True:
             if pc == wait_end:
-                launch.log.append(("ready", rank, wg))
                 pc = gate
+            if pc == ready_at and wait is not None:
+                launch.log.append(("ready", rank, wg))
             code, comment = k.lines[pc]
             if not started and comment == HANDSHAKE_START:
                 started = True
                 launch.passes.append((rank, wg, "RECV" if pc > k.labels[recv_label] else "PUSH"))
-            if not started and pc > gate + 1:
+            if not started and pc > gate + 1 and not (
+                    window and window[0] <= pc <= window[3]
+                    and (not window[1] < pc < window[2] or comment in PREPASS_LOOP)):
                 pc += 1
                 continue
             steps += 1
@@ -420,6 +442,8 @@ class World:
                 raise Hang(f"rank {rank}: {steps} instructions")
             if comment in (POLL, SEND_POLL):
                 launch.polls.append((rank, comment, st["exec"]))
+            if comment == RECV_POLL:
+                launch.log.append(("recv poll", rank, wg))
             if comment == DRAIN_START and started:
                 launch.drains.append(rank)
                 launch.log.append(("drain", rank, None))

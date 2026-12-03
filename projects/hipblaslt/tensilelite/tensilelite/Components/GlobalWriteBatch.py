@@ -238,6 +238,10 @@ def emitFusedRSGate(module, recvLabelName):
 
 FUSED_RS_POLL_SLEEP = 16
 
+def fusedRSMIOutReg(item):
+  """The MI output register an item of the mul-alpha or acc-read queue reads."""
+  return item.getParams()[1] if isinstance(item, VMovB32) else item.getParams()[2]
+
 def fusedRSRecvAdds(kernel):
   """True where the GemmRS RECV pass adds the receive slots: FusedRSWait 1, D-writing (GSU=1) store trees."""
   return kernel["ProblemType"]["FusedA2A"] == "GemmRS" and kernel["FusedRSWait"] != 0 \
@@ -313,34 +317,31 @@ def fusedRSBandBit(module, dst, bandS, rankS):
   module.add(SSubU32(dst=sgpr(dst), src0=sgpr(bandS), src1=sgpr(dst), comment="fused-RS: band in the segment"))
   module.add(SBfmB32(dst=sgpr(dst), src0=1, src1=sgpr(dst), comment="fused-RS: band bit"))
 
-def emitFusedRSRecvWait(module, kw):
-  """FusedA2A=GemmRS FusedRSWait 1 RECV wait, once before a store code tree. A RECV work-group
-  (FusedRSDst < 0) loads FusedMyRank, FusedW and FusedRSRecvDelta = peer_<myRank>_bufPtr - AddressD -
-  myRank*segN*M*2 bytes; with W > 1, wave 0 polls this card's flag block (one lane per other source,
-  system scope) until every slot has the bit of the work-group's band, invalidates
-  to system scope and reads the flags again, and every wave passes a barrier. Returns the SGPR pairs
-  (FusedMyRank, FusedW) and FusedRSRecvDelta."""
+def emitFusedRSRecvSetup(module, kw):
+  """FusedA2A=GemmRS FusedRSWait 1, once before the store code trees. A RECV work-group (FusedRSDst < 0) loads
+  FusedMyRank, FusedW, this card's flag block pointer and FusedRSRecvDelta = peer_<myRank>_bufPtr - AddressD -
+  myRank*segN*M*2 bytes. Returns the SGPR pairs (FusedMyRank, FusedW), FusedRSRecvDelta and the flag block
+  pointer."""
   from .Signature import fusedA2AKernArgLayout
   assert kw.states.kernel["WavefrontSize"] == 32, "FusedA2A=GemmRS RECV wait builds a wave32 EXEC mask"
   assert kw.states.kernel["FusedRSWait"] == 1, kw.states.kernel["FusedRSWait"]
   layout = fusedA2AKernArgLayout()
   fusedBase = kw.states.fusedA2AKernArgBase
-  endLabel = Label(kw.labels.getNameInc("fusedRS_recv_wait_end"), "")
-  syncLabel = Label(kw.labels.getNameInc("fusedRS_recv_sync"), "")
-  pollLabel = Label(kw.labels.getNameInc("fusedRS_recv_poll"), "")
-  arrivedLabel = Label(kw.labels.getNameInc("fusedRS_recv_arrived"), "")
+  endLabel = Label(kw.labels.getNameInc("fusedRS_recv_setup_end"), "")
   rankW = kw.sgprPool.checkOutAligned(2, 2, tag="fusedRS_recvRankW", preventOverflow=False)
   delta = kw.sgprPool.checkOutAligned(2, 2, tag="fusedRS_recvDelta", preventOverflow=False)
+  flagPtr = kw.sgprPool.checkOutAligned(2, 2, tag="fusedRS_recvFlagPtr", preventOverflow=False)
   flagBase = kw.sgprPool.checkOutAligned(4, 4, tag="fusedRS_recvFlagBase", preventOverflow=False)
   tmp = kw.sgprPool.checkOutAligned(2, 2, tag="fusedRS_recvTmp", preventOverflow=False)
 
-  module.addComment1("fused-RS RECV wait")
-  module.add(SCmpLtI32(src0=sgpr("FusedRSDst"), src1=0, comment="fused-RS RECV wait: own segment?"))
-  module.add(SCBranchSCC0(labelName=endLabel.getLabelName(), comment="fused-RS: PUSH unit -> no wait"))
+  module.addComment1("fused-RS RECV setup")
+  module.add(SCmpLtI32(src0=sgpr("FusedRSDst"), src1=0, comment="fused-RS RECV setup: own segment?"))
+  module.add(SCBranchSCC0(labelName=endLabel.getLabelName(), comment="fused-RS: PUSH unit -> no RECV setup"))
   module.add(SLoadB64(dst=sgpr(rankW, 2), base=sgpr("KernArgAddress", 2),
                       soffset=hex(fusedBase + layout["FusedMyRank"]), comment="fused-RS: FusedMyRank, FusedW"))
   module.add(SWaitCnt(kmcnt=0, comment="fused-RS: wait FusedMyRank, FusedW"))
   fusedA2ALoadFlagBaseByRank(module, kw, flagBase, rankW, tmp)
+  module.add(SMovB64(dst=sgpr(flagPtr, 2), src=sgpr(flagBase, 2), comment="fused-RS: this card's flag block"))
   module.add(SSubU32(dst=sgpr(delta), src0=sgpr(flagBase + 2), src1=sgpr("AddressD"),
                      comment="fused-RS: recv base - AddressD (lo)"))
   module.add(SSubBU32(dst=sgpr(delta + 1), src0=sgpr(flagBase + 3), src1=sgpr("AddressD+1"),
@@ -349,36 +350,43 @@ def emitFusedRSRecvWait(module, kw):
   module.add(SSubU32(dst=sgpr(delta), src0=sgpr(delta), src1=sgpr(tmp), comment="fused-RS: FusedRSRecvDelta (lo)"))
   module.add(SSubBU32(dst=sgpr(delta + 1), src0=sgpr(delta + 1), src1=sgpr(tmp + 1),
                       comment="fused-RS: FusedRSRecvDelta (hi)"))
-  module.add(SCmpEQU32(src0=sgpr(rankW + 1), src1=1, comment="fused-RS: W == 1?"))
-  module.add(SCBranchSCC1(labelName=endLabel.getLabelName(), comment="fused-RS: W == 1 -> nothing to receive"))
+  module.add(endLabel)
+  kw.sgprPool.checkIn(tmp)
+  kw.sgprPool.checkIn(flagBase)
+  return rankW, delta, flagPtr
 
+def emitFusedRSRecvWaitSource(module, kw, rankW, flagPtr, srcSgpr):
+  """FusedA2A=GemmRS RECV wait for one source: wave 0 polls flag[src] of this card's flag block (system scope)
+  until it has the bit of the work-group's band, invalidates to system scope and reads it again, and every
+  wave passes a barrier."""
+  syncLabel = Label(kw.labels.getNameInc("fusedRS_recv_sync"), "")
+  pollLabel = Label(kw.labels.getNameInc("fusedRS_recv_poll"), "")
+  arrivedLabel = Label(kw.labels.getNameInc("fusedRS_recv_arrived"), "")
+  tmp = kw.sgprPool.checkOutAligned(2, 2, tag="fusedRS_recvTmp", preventOverflow=False)
   module.add(VReadfirstlaneB32(dst=sgpr(tmp), src=vgpr("Serial"), comment="fused-RS: wave 0 polls"))
   module.add(SCmpEQU32(src0=sgpr(tmp), src1=0, comment="fused-RS: wave 0?"))
   module.add(SCBranchSCC0(labelName=syncLabel.getLabelName(), comment="fused-RS: other waves -> barrier"))
-  fusedRSOtherSourcesExec(module, tmp, rankW)
-  want = tmp
-  fusedRSBandBit(module, want, fusedRSBand(module, tmp + 1, kw.states.kernel["ClusterDim"][1]), rankW)
+  module.add(SBfmB32(dst=sgpr(tmp), src0=1, src1=sgpr(srcSgpr), comment="fused-RS: 1 << src"))
+  module.add(SMovB32(dst=EXEC(), src=sgpr(tmp), comment="fused-RS: EXEC = lane src"))
+  fusedRSBandBit(module, tmp, fusedRSBand(module, tmp + 1, kw.states.kernel["ClusterDim"][1]), rankW)
   vOff = kw.vgprPool.checkOut(1, tag="fusedRS_recvPollOff")
   vVal = kw.vgprPool.checkOut(1, tag="fusedRS_recvPollVal")
   module.add(pollLabel)
-  fusedRSFlagPoll(module, flagBase, vOff, vVal, "fused-RS RECV: poll flag[lane]", want, bits=True)
-  module.add(SCBranchVCCZ(labelName=arrivedLabel.getLabelName(), comment="fused-RS: every source arrived"))
+  fusedRSFlagPoll(module, flagPtr, vOff, vVal, "fused-RS RECV: poll flag[src]", tmp, bits=True)
+  module.add(SCBranchVCCZ(labelName=arrivedLabel.getLabelName(), comment="fused-RS: src arrived"))
   module.add(SSleep(simm16=FUSED_RS_POLL_SLEEP, comment="fused-RS: back off between polls"))
   module.add(SBranch(labelName=pollLabel.getLabelName(), comment="fused-RS: poll again"))
   module.add(arrivedLabel)
-  module.add(GlobalInv(scope=CacheScope.SCOPE_SYS, comment="fused-RS RECV: acquire the receive slots"))
+  module.add(GlobalInv(scope=CacheScope.SCOPE_SYS, comment="fused-RS RECV: acquire slot src"))
   # No separate wait for global_inv; the reload's s_wait_loadcnt retires it.
-  fusedRSFlagPoll(module, flagBase, vOff, vVal, "fused-RS RECV: reload flag[lane] after global_inv", want, bits=True)
-  module.add(SCBranchVCCNZ(labelName=pollLabel.getLabelName(), comment="fused-RS: a source is still sending"))
+  fusedRSFlagPoll(module, flagPtr, vOff, vVal, "fused-RS RECV: reload flag[src] after global_inv", tmp, bits=True)
+  module.add(SCBranchVCCNZ(labelName=pollLabel.getLabelName(), comment="fused-RS: src is still sending"))
   kw.vgprPool.checkIn(vVal)
   kw.vgprPool.checkIn(vOff)
   module.add(SMovB32(dst=EXEC(), src=-1, comment="fused-RS: full exec"))
   module.add(syncLabel)
-  module.add(SBarrier(comment="fused-RS SDMA handshake sync: receive slots arrived"))
-  module.add(endLabel)
+  module.add(SBarrier(comment="fused-RS SDMA handshake sync: slot src arrived"))
   kw.sgprPool.checkIn(tmp)
-  kw.sgprPool.checkIn(flagBase)
-  return rankW, delta
 
 def emitFusedA2ANShardLatch(module, kw, sgprName):
   """Latch AM/W into a persistent SGPR in the PROLOGUE.
@@ -842,8 +850,10 @@ class GlobalWriteBatchWriter:
     assert self._checkAtomicPreconditions()
     module = Module(self.moduleName)
     self._prolog(module)
-    if self.ss.fusedRSRecv:
-      self._emitFusedRSRecvAdd(module)
+    if self.parentWriter.states.fusedRSPrepassSrd is not None:
+      self._emitFusedRSPrepassAdd(module)
+      self._epilog(module)
+      return module
     # The bias/SAV drain ordering prevents store-side LDS traffic from racing
     # cross-wave epilogue reads. Multi-DU emits the drain+barrier before
     # _emitAdd; non-multi-DU emits _emitAdd first.
@@ -4290,31 +4300,16 @@ class GlobalWriteBatchWriter:
     module.add(afterLabel)
     module.add(self.getEdgeMovInstType()(EXEC(), -1, "fused-A2A: restore full exec after single-lane handshake"))
 
-  def _emitFusedRSRecvAdd(self, module: Module):
-    """FusedA2A=GemmRS RECV pass, FusedRSWait 1: for each source src != myRank, load the batch's elements of
-    receive slot src into elementDataRecv and add them, as FP32, to the batch's values. The slot is read
-    through SrdD + FusedRSRecvDelta + src*segN*M*2 with D's address VGPRs, offsets and row steps."""
+  def _emitFusedRSPrepassAdd(self, module: Module):
+    """FusedA2A=GemmRS RECV prepass batch: load the batch's elements of one receive slot through
+    fusedRSPrepassSrd, stepping it by the elements' row increments, and add them, as FP32, to the MI output
+    registers the mul-alpha queue reads them from."""
     kw = self.parentWriter
-    rankW, delta = kw.states.fusedRSRecvSgprs
+    srdSgpr = kw.states.fusedRSPrepassSrd
     nElements = len(self.batchElements)
     bps = int(self.kernel["ProblemType"]["DestDataType"].numBytes() * self.gwvw)
-    srcSgpr = kw.sgprPool.checkOut(1, tag="fusedRS_recvSrc", preventOverflow=False)
-    offSgpr = kw.sgprPool.checkOutAligned(2, 2, tag="fusedRS_recvOff", preventOverflow=False)
-    srdSgpr = kw.sgprPool.checkOutAligned(4, 4, tag="fusedRS_recvSrd", preventOverflow=False)
-    loopLabel = Label(kw.labels.getNameInc("fusedRS_recv_src"), "")
-    nextLabel = Label(kw.labels.getNameInc("fusedRS_recv_next"), "")
-    module.addComment1("fused-RS RECV: add the other sources' receive slots")
-    module.add(SMovB32(dst=sgpr(srcSgpr), src=0, comment="fused-RS: src = 0"))
-    module.add(SMovB64(dst=sgpr(srdSgpr + 2, 2), src=sgpr("SrdD+2", 2), comment="fused-RS: D's limit and flags"))
-    module.add(loopLabel)
-    module.add(SCmpEQU32(src0=sgpr(srcSgpr), src1=sgpr(rankW), comment="fused-RS: src == myRank?"))
-    module.add(SCBranchSCC1(labelName=nextLabel.getLabelName(), comment="fused-RS: skip the own slot"))
-    fusedRSSlotBytes(module, offSgpr, srcSgpr, "src")
-    module.add(SAddU32(dst=sgpr(offSgpr), src0=sgpr(offSgpr), src1=sgpr(delta), comment="fused-RS: + FusedRSRecvDelta (lo)"))
-    module.add(SAddCU32(dst=sgpr(offSgpr + 1), src0=sgpr(offSgpr + 1), src1=sgpr(delta + 1),
-                        comment="fused-RS: + FusedRSRecvDelta (hi)"))
-    module.add(SAddU32(dst=sgpr(srdSgpr), src0=sgpr("SrdD+0"), src1=sgpr(offSgpr), comment="fused-RS: slot SRD (lo)"))
-    module.add(SAddCU32(dst=sgpr(srdSgpr + 1), src0=sgpr("SrdD+1"), src1=sgpr(offSgpr + 1), comment="fused-RS: slot SRD (hi)"))
+    assert kw.states.bpeCinternal == kw.states.bpr, "fused-RS prepass adds one FP32 register per element"
+    module.addComment1("fused-RS RECV prepass: add slot src")
     for elementIdx in range(nElements):
       addrCalc = self.ss.elementAddr[elementIdx]
       if self.ss.optSrdIncForRow and addrCalc.rowInc:
@@ -4325,18 +4320,10 @@ class GlobalWriteBatchWriter:
     for elementIdx in range(nElements):
       module.add(SWaitCnt(vlcnt=nElements - 1 - elementIdx, comment="fused-RS: element %u of slot src" % elementIdx))
       for vi in range(self.gwvw):
-        sumIdx = self.ss.elementSumIdx[elementIdx] + vi - kw.states.c.startVgprValu
+        mi = fusedRSMIOutReg(self.codeMulAlpha.popFirstItem())
         module.add(VCvtBF16toFP32(dst=vgpr(self.tmpVgpr), src=vgpr(self.ss.elementDataRecv[elementIdx] + vi // 2),
                                   vgprMask=None, vi=vi))
-        module.add(VAddF32(dst=vgpr("ValuC+%u" % sumIdx), src0=vgpr(self.tmpVgpr), src1=vgpr("ValuC+%u" % sumIdx),
-                           comment="fused-RS: += slot src"))
-    module.add(nextLabel)
-    module.add(SAddU32(dst=sgpr(srcSgpr), src0=sgpr(srcSgpr), src1=1, comment="fused-RS: next src"))
-    module.add(SCmpLtU32(src0=sgpr(srcSgpr), src1=sgpr(rankW + 1), comment="fused-RS: src < W?"))
-    module.add(SCBranchSCC1(labelName=loopLabel.getLabelName(), comment="fused-RS: next source"))
-    kw.sgprPool.checkIn(srdSgpr)
-    kw.sgprPool.checkIn(offSgpr)
-    kw.sgprPool.checkIn(srcSgpr)
+        module.add(VAddF32(dst=mi, src0=vgpr(self.tmpVgpr), src1=mi, comment="fused-RS: += slot src"))
 
   def _emitFusedRSHandshake(self, module: Module):
     """Emit the FusedA2A=GemmRS handshake of the store pass being emitted.

@@ -28,6 +28,7 @@ from rocisa import rocIsa, countInstruction, countGlobalRead, countSMemLoad, fin
 from rocisa.asmpass import getActFuncModuleName, getActFuncBranchModuleName
 from rocisa.code import KernelBody, Label, Macro, Module, RegSet, SrdUpperValue, \
                         StructuredModule, TextBlock, ValueEndif, ValueIf, ValueSet, SignatureBase
+from rocisa.container import Holder
 from rocisa.container import DSModifiers, SDWAModifiers, VOP3PModifiers, \
                       MUBUFModifiers, SMEMModifiers, EXEC, EXECLO, EXECHI, VCC, RegisterContainer, \
                       DPPModifiers, vgpr, sgpr, accvgpr, mgpr, ContinuousRegister, \
@@ -81,7 +82,8 @@ from .Components.LraTileAssignment import mx2dFreeOffset
 from .Components.GL2Prefetch import GL2PrefetchLoad
 from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.GlobalWriteBatch import GlobalWriteBatchWriter, emitFusedA2AGate, FusedA2ADirect, \
-    emitFusedA2ADirectPrologue, emitFusedRSGate, emitFusedRSRecvWait, fusedRSRecvAdds
+    emitFusedA2ADirectPrologue, emitFusedRSGate, emitFusedRSRecvSetup, emitFusedRSRecvWaitSource, fusedRSRecvAdds, \
+    fusedRSSlotBytes, fusedRSMIOutReg
 from .Components.Signature import FUSED_A2A_A2AGEMM_DONE_OFFSET, FUSED_A2A_A2AGEMM_FLAG_OFFSET, \
     FUSED_A2A_CURSOR_BYTES, FUSED_A2A_DRAIN_SEND, FUSED_A2A_LINE_BYTES, FUSED_A2A_MAX_RANKS, \
     PEER_GROUP_BYTES, fusedA2AKernArgLayout
@@ -20538,7 +20540,7 @@ class KernelWriterAssembly(KernelWriter):
     if self.states.numStoreSgprToLoad or self.states.numStoreSgprToLoad2: # Wait for kernel args
       module.add(SWaitCnt(kmcnt=0, comment="wait for %u bytes of kern args."%((self.states.numStoreSgprToLoad+self.states.numStoreSgprToLoad2) * 4)))
     if kernel["ProblemType"]["FusedA2A"] == "GemmRS" and kernel["FusedRSWait"] != 0:
-      self.states.fusedRSRecvSgprs = emitFusedRSRecvWait(module, self)
+      self.states.fusedRSRecvSgprs = emitFusedRSRecvSetup(module, self)
 
     if not noGSUBranch:
       labelMB = Label(self.labels.getNameInc("GW_MB"), comment="Global Write MB")
@@ -22092,14 +22094,16 @@ class KernelWriterAssembly(KernelWriter):
         def _emit_batch_loop(ss=ss, numElementsPerBatch=numElementsPerBatch, nBatchesPerRow=nBatchesPerRow,
                              numBatches=numBatches, numBatchesCLS=numBatchesCLS,
                              next_firing_per_batch=next_firing_per_batch,
-                             next_rowInc_per_batch=next_rowInc_per_batch):
+                             next_rowInc_per_batch=next_rowInc_per_batch,
+                             passApplyAlpha=applyAlpha, mulAlphaSrc=codeMulAlpha,
+                             accVgprReadSrc=codeAccVgprRead):
           nonlocal biasLocalBarrierInit
           m = Module("storeBatchLoop")
           # codeAccVgprRead / codeMulAlpha are consumed in-place (popFirstItem) by
           # globalWriteBatch. For the FusedA2A=GemmA2A two-pass replay each pass must start
           # from an unconsumed queue, so take a per-pass deepcopy.
-          passAccVgprRead = deepcopy(codeAccVgprRead) if codeAccVgprRead is not None else None
-          passMulAlpha    = deepcopy(codeMulAlpha) if codeMulAlpha is not None else None
+          passAccVgprRead = deepcopy(accVgprReadSrc) if accVgprReadSrc is not None else None
+          passMulAlpha    = deepcopy(mulAlphaSrc) if mulAlphaSrc is not None else None
           for batchIdx in range(0, numBatchesCLS):
             elementStartIdx = batchIdx * numElementsPerBatch
             elementStopIdx = min( elementStartIdx + numElementsPerBatch, len(element) )
@@ -22116,7 +22120,7 @@ class KernelWriterAssembly(KernelWriter):
             _next_firing_rowInc = next_firing_per_batch[batchIdx]
             _direct_next_rowInc = next_rowInc_per_batch[batchIdx] if batchIdx < numBatches else 0
             m.add(self.globalWriteBatch(kernel, tPA, tPB, activation, ss, batchIdx, \
-                applyAlpha, beta, edge, atomic, gwvw, atomicW, \
+                passApplyAlpha, beta, edge, atomic, gwvw, atomicW, \
                 elementsThisBatch, self.vgprs.addrE, self.vgprs.addrD, self.vgprs.addrC, self.vgprs.addrBias, \
                 self.vgprs.addrScaleAVec, self.vgprs.addrScaleBVec, self.vgprs.addrScaleAlphaVec, \
                 biasLocalBarrierInit, tmpVgpr, tmpVgprDynamic, cvtVgprStruct, activationSetPCStruct, \
@@ -22176,11 +22180,69 @@ class KernelWriterAssembly(KernelWriter):
             self.states.fusedA2ADispatchMode = "RECV" if gemmRS else "LOCAL"
             if ssRecv is not None:
               recvEPB, recvBPR, recvBatches, _ = recvBatching
-              ssRecv.resetState()
-              ssRecv.firstBatch = True
-              ssRecv.lsuStartVgprOffset = 0
-              actLoopModule.add(_emit_batch_loop(ssRecv, recvEPB, recvBPR, recvBatches, recvBatches,
-                                                 [0] * recvBatches, [0] * recvBatches))
+              alphaInStore = kernel["InterleaveAlpha"] != 1 and applyAlpha
+              miQueue = codeMulAlpha if codeMulAlpha is not None else codeAccVgprRead
+              assert miQueue is not None and (codeMulAlpha is not None or not alphaInStore), \
+                "the fused-RS RECV prepass finds each element's MI output register in the mul-alpha or acc-read queue"
+              miRegs = [fusedRSMIOutReg(item) for item in miQueue.items()]
+              if alphaInStore:
+                actLoopModule.addComment1("fused-RS RECV: MI output registers *= alpha before the prepass")
+                for mi in miRegs:
+                  actLoopModule.add(VMulF32(dst=mi, src0=sgpr("Alpha"), src1=mi, comment="fused-RS: MI out reg *= alpha"))
+              rankW, delta, flagPtr = self.states.fusedRSRecvSgprs
+              iSgpr = self.sgprPool.checkOut(1, tag="fusedRS_prepassI", preventOverflow=False)
+              srcSgpr = self.sgprPool.checkOut(1, tag="fusedRS_prepassSrc", preventOverflow=False)
+              offSgpr = self.sgprPool.checkOutAligned(2, 2, tag="fusedRS_prepassOff", preventOverflow=False)
+              srdSgpr = self.sgprPool.checkOutAligned(4, 4, tag="fusedRS_prepassSrd", preventOverflow=False)
+              srcLabel = Label(self.labels.getNameInc("fusedRS_prepass_src"), "")
+              doneLabel = Label(self.labels.getNameInc("fusedRS_prepass_done"), "")
+              actLoopModule.addComment1("fused-RS RECV prepass: src = (myRank - 1 - i) % W, i = 0 .. W - 2")
+              actLoopModule.add(SMovB32(dst=sgpr(iSgpr), src=0, comment="fused-RS: i = 0"))
+              actLoopModule.add(SCmpEQU32(src0=sgpr(rankW + 1), src1=1, comment="fused-RS prepass: W == 1?"))
+              actLoopModule.add(SCBranchSCC1(labelName=doneLabel.getLabelName(), comment="fused-RS: nothing to receive"))
+              actLoopModule.add(srcLabel)
+              actLoopModule.add(SAddU32(dst=sgpr(srcSgpr), src0=sgpr(rankW), src1=sgpr(rankW + 1), comment="fused-RS: myRank + W"))
+              actLoopModule.add(SSubU32(dst=sgpr(srcSgpr), src0=sgpr(srcSgpr), src1=1, comment="fused-RS: - 1"))
+              actLoopModule.add(SSubU32(dst=sgpr(srcSgpr), src0=sgpr(srcSgpr), src1=sgpr(iSgpr), comment="fused-RS: - i"))
+              actLoopModule.add(SSubU32(dst=sgpr(offSgpr), src0=sgpr(srcSgpr), src1=sgpr(rankW + 1)))
+              actLoopModule.add(SCmpGeU32(src0=sgpr(srcSgpr), src1=sgpr(rankW + 1)))
+              actLoopModule.add(SCSelectB32(dst=sgpr(srcSgpr), src0=sgpr(offSgpr), src1=sgpr(srcSgpr), comment="fused-RS: src"))
+              emitFusedRSRecvWaitSource(actLoopModule, self, rankW, flagPtr, srcSgpr)
+              fusedRSSlotBytes(actLoopModule, offSgpr, srcSgpr, "src")
+              actLoopModule.add(SAddU32(dst=sgpr(offSgpr), src0=sgpr(offSgpr), src1=sgpr(delta),
+                                        comment="fused-RS: + FusedRSRecvDelta (lo)"))
+              actLoopModule.add(SAddCU32(dst=sgpr(offSgpr + 1), src0=sgpr(offSgpr + 1), src1=sgpr(delta + 1),
+                                         comment="fused-RS: + FusedRSRecvDelta (hi)"))
+              actLoopModule.add(SAddU32(dst=sgpr(srdSgpr), src0=sgpr("SrdD+0"), src1=sgpr(offSgpr),
+                                        comment="fused-RS: slot SRD (lo)"))
+              actLoopModule.add(SAddCU32(dst=sgpr(srdSgpr + 1), src0=sgpr("SrdD+1"), src1=sgpr(offSgpr + 1),
+                                         comment="fused-RS: slot SRD (hi)"))
+              actLoopModule.add(SMovB64(dst=sgpr(srdSgpr + 2, 2), src=sgpr("SrdD+2", 2), comment="fused-RS: D's limit and flags"))
+              self.states.fusedRSPrepassSrd = srdSgpr
+              try:
+                ssRecv.resetState()
+                ssRecv.firstBatch = True
+                ssRecv.lsuStartVgprOffset = 0
+                actLoopModule.add(_emit_batch_loop(ssRecv, recvEPB, recvBPR, recvBatches, recvBatches,
+                                                   [0] * recvBatches, [0] * recvBatches, passApplyAlpha=False,
+                                                   mulAlphaSrc=miQueue, accVgprReadSrc=None))
+              finally:
+                self.states.fusedRSPrepassSrd = None
+              actLoopModule.add(SAddU32(dst=sgpr(iSgpr), src0=sgpr(iSgpr), src1=1, comment="fused-RS: i += 1"))
+              actLoopModule.add(SSubU32(dst=sgpr(offSgpr), src0=sgpr(rankW + 1), src1=1, comment="fused-RS: W - 1"))
+              actLoopModule.add(SCmpLtU32(src0=sgpr(iSgpr), src1=sgpr(offSgpr), comment="fused-RS: i < W - 1?"))
+              actLoopModule.add(SCBranchSCC1(labelName=srcLabel.getLabelName(), comment="fused-RS: next source"))
+              actLoopModule.add(doneLabel)
+              for s in (srdSgpr, offSgpr, srcSgpr, iSgpr):
+                self.sgprPool.checkIn(s)
+              biasLocalBarrierInit = False
+              if alphaInStore:
+                copyMIOut = Module("fusedRSCopyMIout")
+                copyMIOut.setItems([VMovB32(dst=vgpr(Holder(name="ValuC")), src=mi, comment="copy MI out reg")
+                                    for mi in miRegs])
+                actLoopModule.add(_emit_batch_loop(mulAlphaSrc=copyMIOut))
+              else:
+                actLoopModule.add(_emit_batch_loop())
             else:
               actLoopModule.add(_emit_batch_loop())
             actLoopModule.add(afterLabel)

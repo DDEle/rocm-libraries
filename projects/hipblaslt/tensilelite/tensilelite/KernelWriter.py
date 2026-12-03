@@ -601,8 +601,11 @@ class StateValues:
     self.fusedA2ADirect = None
     # GemmRS: the RECV pass's counter3 tally label, which the PUSH pass's handshake branches to.
     self.fusedRSTallyLabel = None
-    # GemmRS FusedRSWait 1: (FusedMyRank/FusedW pair, FusedRSRecvDelta pair) from the RECV wait.
+    # GemmRS FusedRSWait 1: (FusedMyRank/FusedW pair, FusedRSRecvDelta pair, flag block pointer pair) from the
+    # RECV setup.
     self.fusedRSRecvSgprs = None
+    # GemmRS RECV prepass: the receive-slot SRD its store batches load through, None outside the prepass.
+    self.fusedRSPrepassSrd = None
 
     self.preloadGuard = []
     self.tmpvgpr = {}

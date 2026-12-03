@@ -9,6 +9,7 @@ stored values.
 """
 
 import functools
+import re
 
 import pytest
 
@@ -97,9 +98,10 @@ def _check_order(where, k, tile, world_size):
             assert ev == [], f"{where}: wave {wave} events {ev}"
         elif wave == 0:
             assert ev[-2:] == ["inv", "barrier"] and "poll" in ev, f"{where}: wave 0 events end {ev[-3:]}"
-            assert ev.count("inv") == 1 and ev.count("barrier") == 1, f"{where}: wave 0 events {set(ev)}"
+            assert ev.count("inv") == world_size - 1 and ev.count("barrier") == world_size - 1, (
+                f"{where}: wave 0 events {ev}")
         else:
-            assert ev == ["barrier"], f"{where}: wave {wave} events {ev}"
+            assert ev == ["barrier"] * (world_size - 1), f"{where}: wave {wave} events {ev}"
     assert not tile.unacquired, f"{where}: {len(tile.unacquired)} receive reads before global_inv retired"
 
 
@@ -126,7 +128,9 @@ def test_fused_rs_gfx1250_recv_wait_and_reduce(cluster_dim, wait):
                     tile = world.tile(rank, reg, k.trees[tree], _acc(True), alpha, _recv_value)
                     if others:
                         assert not tile.run(200), f"{where}: passed the wait without source {others[-1]}"
-                        assert not tile.recv_reads and not tile.stores, f"{where}: read or stored before arrival"
+                        early = {src for src, _m, _n in tile.recv_reads}
+                        assert others[-1] not in early and not tile.stores, (
+                            f"{where}: read slot {others[-1]} or stored before it arrived")
                         assert tile.at[0] == "spin" and all(tile.at[w] == "barrier" for w in range(1, k.waves)), (
                             f"{where}: waves at {tile.at}")
                         world.mem[flag(others[-1])] = 1
@@ -148,7 +152,7 @@ def test_fused_rs_gfx1250_recv_wait_and_reduce(cluster_dim, wait):
                                            for n in range(n0, n0 + k.mt1)}, f"{where}: D stores"
                     for (m, n), got in stored.items():
                         x0 = L.f32(L.f32_bits(alpha * _acc(True)(*pos[(m - m0, n - n0)])))
-                        recv = [_recv_value(src, m, n) for src in others]
+                        recv = [_recv_value((rank - 1 - i) % world_size, m, n) for i in range(world_size - 1)]
                         want = L.bf16(L.f32_bits(_fsum([x0] + recv)))
                         assert got == want, f"{where}: D[{m}, {n}] = {got:#06x}, want {want:#06x}"
                         if others:
@@ -166,8 +170,8 @@ def test_fused_rs_gfx1250_recv_wait_and_reduce(cluster_dim, wait):
     assert all(rounding.values()), f"the reference does not tell the summation apart: {rounding}"
 
 
-def _wait_block(k, start):
-    """(code, comment) from the RECV wait at `start` to its end label."""
+def _setup_block(k, start):
+    """(code, comment) from the RECV setup at `start` to its end label."""
     return [(code, c) for code, c in k.lines[start:k.wait_end(start)] if code]
 
 
@@ -179,28 +183,39 @@ def test_fused_rs_gfx1250_recv_wait_code(cluster_dim, wait):
             f"Kernel {base!r}: FusedRSWait=0 waits or reduces")
     for base, k in _kernels(cluster_dim, wait):
         assert_assembles(k.src, base)
-        waits = [i for i, (_code, c) in enumerate(k.lines) if c == L.RECV_WAIT]
+        setups = [i for i, (_code, c) in enumerate(k.lines) if c == L.RECV_WAIT]
         trees = sorted(k.trees.values())
-        assert len(waits) == len(trees), f"Kernel {base!r}: {len(waits)} RECV waits, {len(trees)} store trees"
-        for tree, wait in zip(trees, waits):
+        assert len(setups) == len(trees), f"Kernel {base!r}: {len(setups)} RECV setups, {len(trees)} store trees"
+        for tree, setup in zip(trees, setups):
             first_gate = min(g for g in k.gates if g > tree)
-            assert tree < wait < first_gate, f"Kernel {base!r}: wait at {wait} not before the gates of {tree}"
-            block = _wait_block(k, wait)
-            codes = [code for code, _c in block]
-            inv = codes.index("global_inv scope:SCOPE_SYS")
-            first = lambda p, at=0: next(i for i, c in enumerate(codes[at:], at) if c.startswith(p))
-            reload = next(i for i, (_code, c) in enumerate(block) if c == L.RECV_RELOAD)
-            order = [first("global_load_b32"), first("s_sleep"), inv, reload, first("s_wait_loadcnt 0", reload),
-                     first("s_barrier_signal -1", inv), first("s_barrier_wait -1", inv)]
-            assert order == sorted(order), f"Kernel {base!r}: wait order {order}"
-            assert "scope:SCOPE_SYS" in codes[order[0]] and "scope:SCOPE_SYS" in codes[reload], codes[order[0]]
-            recv_load = next(i for i in range(k.wait_end(wait), len(k.lines)) if k.lines[i][1] == L.RECV_LOAD)
-            assert recv_load < next(t for t in trees + [len(k.lines)] if t > wait), (
-                f"Kernel {base!r}: no receive load in the store tree of the wait at {wait}")
-            assert sum(c.startswith("global_inv") for c in codes) == 1
-            assert sum(c.startswith("s_barrier_wait") for c in codes) == 1
+            assert tree < setup < first_gate, f"Kernel {base!r}: setup at {setup} not before the gates of {tree}"
+            assert not [c for _code, c in _setup_block(k, setup) if c in (L.RECV_POLL, L.RECV_LOAD)], (
+                f"Kernel {base!r}: the RECV setup at {setup} waits or reads")
+        prepasses = 0
         for gate in k.gates:
             push, recv = k.passes(gate)
-            assert not [c for _code, c in push if c == L.RECV_LOAD], f"Kernel {base!r}: reduce in the PUSH pass"
+            assert not [c for _code, c in push if c in (L.RECV_POLL, L.RECV_LOAD)], (
+                f"Kernel {base!r}: wait or reduce in the PUSH pass")
+            codes = [code for code, _c in recv]
+            comments = [c for _code, c in recv]
+            done = next((i for i, code in enumerate(codes) if re.fullmatch(L.PREPASS_DONE + ":", code)), None)
+            if done is None:
+                assert not [c for c in comments if c in (L.RECV_POLL, L.RECV_LOAD)], (
+                    f"Kernel {base!r}: a RECV pass without the prepass waits or reads")
+                continue
+            prepasses += 1
+            first = lambda p, at=0: next(i for i, c in enumerate(codes[at:], at) if c.startswith(p))
+            poll, reload = comments.index(L.RECV_POLL), comments.index(L.RECV_RELOAD)
+            inv = codes.index("global_inv scope:SCOPE_SYS")
+            order = [poll, first("s_sleep", poll), inv, reload, first("s_wait_loadcnt 0", reload),
+                     first("s_barrier_signal -1", inv), first("s_barrier_wait -1", inv), comments.index(L.RECV_LOAD), done]
+            assert order == sorted(order), f"Kernel {base!r}: RECV prepass order {order}"
+            assert "scope:SCOPE_SYS" in codes[poll] and "scope:SCOPE_SYS" in codes[reload], codes[poll]
+            assert sum(c.startswith("global_inv") for c in codes[:done]) == 1
+            assert sum(c.startswith("s_barrier_wait") for c in codes[:done]) == 1
+            assert not [c for c in comments[done:] if c in (L.RECV_POLL, L.RECV_LOAD)], (
+                f"Kernel {base!r}: the RECV store pass waits or reads a receive slot")
             stores = [code for code, c in recv if c == "store D"]
             assert stores and not any("scope:SCOPE_DEV" in code for code in stores), f"Kernel {base!r}: RECV store"
+        assert prepasses and prepasses == sum(bool(re.fullmatch(r"label_fusedRS_prepass_src\w*:", code))
+                                              for code, _c in k.lines), f"Kernel {base!r}: {prepasses} RECV prepasses"

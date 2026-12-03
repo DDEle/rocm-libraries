@@ -85,7 +85,9 @@ def test_fused_rs_gfx1250_handshake_every_store_variant(wait):
 @pytest.mark.parametrize("cluster_dim", _CLUSTERS)
 def test_fused_rs_gfx1250_handshake_with_recv_wait(cluster_dim, wait):
     for base, k in _kernels(cluster_dim, wait):
-        for gate in (k.gates[0], k.gates[-1]):
+        gates = [g for g in k.gates if k.prepass_window(g)]
+        assert gates, f"Kernel {base!r}: no RECV prepass"
+        for gate in sorted({gates[0], gates[-1]}):
             for world_size in _WORLDS[1:]:
                 world = L.World(k, world_size, 2, 2, 3)
                 units = [(r, i) for r in range(world_size) for i in range(len(world.work_groups(r)))]
@@ -101,6 +103,11 @@ def test_fused_rs_gfx1250_handshake_with_recv_wait(cluster_dim, wait):
                         log = [(i, kind, wg) for i, (kind, rank, wg) in enumerate(launch.log) if rank == r]
                         ready = [wg for _i, kind, wg in log if kind == "ready" and wg in recv]
                         assert sorted(ready) == sorted(recv), f"{where}: rank {r} RECV units through the wait"
+                        for wg in recv:
+                            polls = [i for i, kind, w in log if kind == "recv poll" and w == wg]
+                            through = next(i for i, kind, w in log if kind == "ready" and w == wg)
+                            assert len(polls) >= world_size - 1 and max(polls) < through, (
+                                f"{where}: rank {r} RECV unit {wg} polled {len(polls)} times")
                         drain = [i for i, kind, _wg in log if kind == "drain"]
                         assert len(drain) == 1 and all(i < drain[0] for i, kind, _wg in log if kind == "ready"), (
                             f"{where}: rank {r} DRAIN before a work-group left the RECV wait")

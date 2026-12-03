@@ -142,11 +142,14 @@ def test_fused_rs_gfx1250_band_recv_wait(cluster_dim, seg_bands):
                     for j in others:
                         world.mem[flag(j)] = full & ~(1 << band)
                     tile = world.tile(rank, reg, k.trees[tree], lambda w, r, i: 1.0, 1.0, lambda s, m, n: 0.5)
-                    for j in others:
+                    order = [(rank - 1 - i) % world_size for i in range(world_size - 1)]
+                    for n, j in enumerate(order):
                         assert not tile.run(200), f"{where}: passed the wait without band {band} of source {j}"
-                        assert not tile.recv_reads and not tile.stores, f"{where}: read or stored before arrival"
+                        read = {src for src, _m, _n in tile.recv_reads}
+                        assert read <= set(order[:n]) and not tile.stores, (
+                            f"{where}: read slots {read} or stored before source {j} arrived")
                         assert tile.at[0] == "spin", f"{where}: wave 0 at {tile.at[0]}"
-                        world.mem[flag(j)] = 1 << band if j != others[-1] else full
+                        world.mem[flag(j)] = 1 << band if n < len(order) - 1 else full
                     assert tile.run(_ROUNDS), f"{where}: did not finish"
                     assert set(tile.passes.values()) == {"RECV"} and not tile.oob and not tile.unacquired, where
                     assert ("poll" in {e for _w, e in tile.events}) == (world_size > 1), f"{where}: polls"
@@ -190,13 +193,13 @@ def test_fused_rs_gfx1250_band_code(cluster_dim):
             bit = next(code for _j, code, c in _block(k, i - 60, i) if c == "fused-RS: band bit").split()[1].rstrip(",")
             assert any(code.endswith(", " + bit) and c == "ATOMIC DW3: src_data lo (addend)"
                        for _j, code, c in body), f"{where}: the ATOMIC does not add {bit}"
-        for wait in k.waits:
-            block = _block(k, wait, k.wait_end(wait))
-            bit = [code.split()[1].rstrip(",") for _j, code, c in block if c == "fused-RS: band bit"]
-            assert len(bit) == 1, f"Kernel {base!r} wait {wait}: band bits {bit}"
-            for poll in (L.RECV_POLL, L.RECV_RELOAD):
-                at = next(n for n, (_j, _code, c) in enumerate(block) if c == poll)
-                dst = re.match(r"global_load_b32 (\S+),", block[at][1]).group(1)
-                ops = [code for _j, code, _c in block[at + 1:] if not code.startswith(("s_wait", "s_set", "s_nop"))]
-                assert ops[:2] == ["v_and_b32 %s, %s, %s" % (dst, bit[0], dst),
-                                   "v_cmp_ne_u32 vcc_lo, %s, %s" % (bit[0], dst)], f"Kernel {base!r} {poll}: {ops[:2]}"
+        polls = [i for i, (_code, c) in enumerate(k.lines) if c in (L.RECV_POLL, L.RECV_RELOAD)]
+        assert polls, f"Kernel {base!r}: no RECV poll"
+        for at in polls:
+            bitAt = max(i for i, (_code, c) in enumerate(k.lines[:at]) if c == "fused-RS: band bit")
+            assert at - bitAt < 40, f"Kernel {base!r} line {at}: band bit at {bitAt}"
+            bit = k.lines[bitAt][0].split()[1].rstrip(",")
+            dst = re.match(r"global_load_b32 (\S+),", k.lines[at][0]).group(1)
+            ops = [code for code, _c in k.lines[at + 1:at + 16] if code and not code.startswith(("s_wait", "s_set", "s_nop"))]
+            assert ops[:2] == ["v_and_b32 %s, %s, %s" % (dst, bit, dst),
+                               "v_cmp_ne_u32 vcc_lo, %s, %s" % (bit, dst)], f"Kernel {base!r} line {at}: {ops[:2]}"

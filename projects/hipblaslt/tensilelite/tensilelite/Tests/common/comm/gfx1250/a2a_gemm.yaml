@@ -40,7 +40,7 @@ BenchmarkProblems:
         - MatrixInstruction:
           - [16, 16, 32, 1, 1, 4, 4, 2, 2]   # MT 128x128
           - [16, 16, 32, 1, 1, 8, 8, 2, 2]   # MT 256x256
-        - PrefetchGlobalRead: [1, 2]
+        - PrefetchGlobalRead: [0, 1, 2]
         - PrefetchLocalRead: [1]
         - DepthU: [64]
         - WavefrontSize: [32]
@@ -67,3 +67,8 @@ BenchmarkProblems:
           - Exact: {sizes: [3072, 300, 1, 4096], world: 8}
           - Exact: {sizes: [3072, 2048, 1, 512], world: 4}
           - Exact: {sizes: [3072, 2048, 1, 512], world: 8}
+          # 31, 32 and 33 token blocks in one MT256 copy group: the second packing pass with
+          # none, one and two blocks.
+          - Exact: {sizes: [256, 7936, 1, 4096], world: 2}
+          - Exact: {sizes: [256, 8192, 1, 4096], world: 2}
+          - Exact: {sizes: [256, 8448, 1, 4096], world: 2}

@@ -217,6 +217,16 @@ def test_a2a_gemm_gfx1250_is_accepted(_gp_gfx942, gfx1250_iim, assembler, capsys
     assert sol["InternalSupportParams"]["SupportUserGSU"] is False
 
 
+@pytest.mark.parametrize("pgr", [0, 2])
+def test_a2a_gemm_gfx1250_accepts_pgr_with_default_eps(_gp_gfx942, gfx1250_iim, assembler, capsys,
+                                                       pgr):
+    params = {k: v for k, v in _GFX1250.items() if k != "ExpandPointerSwap"}
+    sol, out = _derive(gfx1250_iim, assembler, capsys, mode="A2AGemm", PrefetchGlobalRead=pgr,
+                       **params)
+    assert sol.get("Valid") is True, f"expected accept, rejected with: {out!r}"
+    assert not sol["ExpandPointerSwap"]
+
+
 @pytest.mark.parametrize("overrides, msg", [
     ({"A2ASubRounds": 2}, "A2ASubRounds > 1 is not implemented on gfx1250"),
     ({"TDMInst": 0}, "FusedA2A=A2AGemm on gfx1250 requires TDMInst"),
@@ -227,6 +237,10 @@ def test_a2a_gemm_gfx1250_is_accepted(_gp_gfx942, gfx1250_iim, assembler, capsys
      "ClusterDim and PrefetchGL2 with FusedA2A=A2AGemm are not implemented on gfx1250"),
     ({"PrefetchGL2": 2},
      "ClusterDim and PrefetchGL2 with FusedA2A=A2AGemm are not implemented on gfx1250"),
+    ({"PrefetchGlobalRead": 1, "ExpandPointerSwap": True},
+     "ExpandPointerSwap and UnrollLoopSwapGlobalReadOrder with FusedA2A=A2AGemm"),
+    ({"UnrollLoopSwapGlobalReadOrder": 1},
+     "ExpandPointerSwap and UnrollLoopSwapGlobalReadOrder with FusedA2A=A2AGemm"),
     ({"TDMIterateMode": 1}, "requires A and B on one wave-separated descriptor set without iterate mode"),
     ({"TDMIterateMode": 2}, "requires A and B on one wave-separated descriptor set without iterate mode"),
 ])

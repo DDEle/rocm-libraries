@@ -68,6 +68,19 @@ def _switches(src):
     return out
 
 
+def _pgr(src):
+    return int(re.search(r"_PGR(\d)_", re.search(r"^\.globl (\S+)", src, re.M).group(1)).group(1))
+
+
+def _to_loop_begin(src, label):
+    lines = src.splitlines()
+    begin = next(i for i, ln in enumerate(lines) if ln.startswith(label))
+    end = next(i for i in range(begin + 1, len(lines))
+               if lines[i].strip().startswith("s_branch label_LoopBeginL"))
+    return [re.sub(r"(label_(?!A2ALastSegment)[A-Za-z0-9]+?)_\d+\b", r"\1", ln.split("//")[0].strip())
+            for ln in _instructions("\n".join(lines[begin + 1:end + 1]))]
+
+
 def _last_exec_write(insts, i):
     for ln in reversed(insts[:i]):
         m = re.match(r"s_mov_b32 exec_lo, (\S+)", ln)
@@ -201,6 +214,8 @@ def _after_loop_tensor_waits(src):
 def test_a2a_gemm_gfx1250_no_load_loop_drains_like_plain_gemm(results, plain_results):
     plain = {frozenset(_name_tokens(psrc)): psrc for (_pbase, psrc, _e) in plain_results}
     for base, src, _err in results:
+        if _pgr(src) == 0:
+            continue
         want = _after_loop_tensor_waits(plain[frozenset(_name_tokens(src))])
         got = _after_loop_tensor_waits(src)
         assert got >= want, (
@@ -249,9 +264,22 @@ def test_a2a_gemm_gfx1250_switch_selects_like_the_loop_increment(results):
 
 def test_a2a_gemm_gfx1250_step_back_only_after_pgr2_loop_exit(results):
     for base, src, _err in results:
-        pgr = int(re.search(r"_PGR(\d)_", re.search(r"^\.globl (\S+)", src, re.M).group(1)).group(1))
+        pgr = _pgr(src)
         backs = sum("one tdmABIncs back" in ln for ln in _instructions(src))
-        assert backs == (1 if pgr >= 2 else 0), f"Kernel {base!r} (PGR{pgr}): {backs} step-backs"
+        assert backs == (2 if pgr >= 2 else 0), f"Kernel {base!r} (PGR{pgr}): {backs} step-backs"
+
+
+def test_a2a_gemm_gfx1250_loop_skip_enters_a_copy_of_the_switch(results):
+    """A skipped loop branches to LoopSkipL, a copy of the LoopEndL segment switch with the same
+    A2ALastSegment target."""
+    for base, src, _err in results:
+        insts = _instructions(src)
+        to_end = [ln for ln in insts if "label_LoopEndL" in ln.split("//")[0]]
+        to_skip = [ln for ln in insts if "label_LoopSkipL" in ln.split("//")[0]]
+        assert not to_end and len(to_skip) == 1 and "do not enter LoopL" in to_skip[0], (
+            f"Kernel {base!r}: branches to LoopEndL {to_end[:2]}, to LoopSkipL {to_skip}")
+        switch, copy = _to_loop_begin(src, "label_LoopEndL:"), _to_loop_begin(src, "label_LoopSkipL:")
+        assert switch == copy, f"Kernel {base!r}: LoopSkipL is not a copy of the LoopEndL switch"
 
 
 def test_a2a_gemm_gfx1250_loop_body_matches_plain_gemm(results, plain_results):

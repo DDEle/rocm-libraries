@@ -6563,11 +6563,10 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
               self._dcpAdvanceTokens("Read")
 
       module.add(loop)
-      loopChar = self.states.indexChars[kernel["ProblemType"]["IndicesSummation"][self.states.unrollIdx]]
-      strNtab = "" if kernel["AdaptiveGemmNTAB"] == 0 else "_NTA%s_NTB%s" % (nta, ntb)
       module.add(self.a2aNextSegment(kernel, tensorParametersA, tensorParametersB,
                                      stepBack=kernel["PrefetchGlobalRead"] >= 2,
-                                     targetLabel=Label(self.rapLabel("LoopBegin%s%s" % (loopChar, strNtab)), "")))
+                                     targetLabel=self.a2aLoopLabel(kernel, "LoopBegin", nta, ntb),
+                                     skipLabel=self.a2aLoopSkipLabel(kernel, nta, ntb)))
       module.add(self.emitHalfPlrPrefetchAcrossPersistentBlock(
           kernel, tensorParametersA, tensorParametersB))
 
@@ -11985,7 +11984,15 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
     return ""
 
   @abc.abstractmethod
-  def a2aNextSegment(self, kernel, tPA, tPB, stepBack, targetLabel):
+  def a2aNextSegment(self, kernel, tPA, tPB, stepBack, targetLabel, skipLabel=None):
+    return ""
+
+  @abc.abstractmethod
+  def a2aLoopLabel(self, kernel, name, nta=0, ntb=0):
+    return ""
+
+  @abc.abstractmethod
+  def a2aLoopSkipLabel(self, kernel, nta=0, ntb=0):
     return ""
 
   @abc.abstractmethod

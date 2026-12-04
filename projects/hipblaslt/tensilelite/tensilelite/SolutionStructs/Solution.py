@@ -3891,6 +3891,13 @@ class Solution(collections.abc.Mapping):
               or (state["ProblemType"]["Sparse"] and state["DirectToVgprSparseMetadata"]))):
         state["ExpandPointerSwap"] = False
 
+    if state["ProblemType"]["FusedA2A"] == "A2AGemm" and isa[:2] == (12, 5) and \
+       (state["ExpandPointerSwap"] or state["UnrollLoopSwapGlobalReadOrder"]):
+      reject(state, printRejectionReason,
+             "ExpandPointerSwap and UnrollLoopSwapGlobalReadOrder with FusedA2A=A2AGemm "
+             "are not implemented on gfx1250")
+      return
+
     #################################################################
     # ForceUnrollSubIter requirements
     # - Needs PGR > 0, double buffer

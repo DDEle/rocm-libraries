@@ -11437,18 +11437,40 @@ class KernelWriterAssembly(KernelWriter):
       module.add(self.shiftSrd(tc))
     return module
 
-  def a2aNextSegment(self, kernel, tPA, tPB, stepBack, targetLabel):
-    """Unless this is the last segment, switch to the next one and branch to targetLabel."""
+  def a2aNextSegment(self, kernel, tPA, tPB, stepBack, targetLabel, skipLabel=None):
+    """Unless this is the last segment, switch to the next one and branch to targetLabel.
+    With skipLabel, a second copy of it follows at skipLabel."""
     module = Module("a2aNextSegment")
     if kernel["ProblemType"]["FusedA2A"] != "A2AGemm":
       return module
     lastLabel = Label(self.labels.getNameInc("A2ALastSegment"), "")
-    module.add(SCmpEQU32(src0=sgpr("A2AShardCounter"), src1=1, comment="last segment?"))
-    module.add(SCBranchSCC1(labelName=lastLabel.getLabelName(), comment="nothing to switch to"))
-    module.add(self.a2aSwitchSegment(kernel, tPA, tPB, stepBack))
-    module.add(SBranch(labelName=targetLabel.getLabelName(), comment="read the next segment"))
+
+    def switch():
+      module.add(SCmpEQU32(src0=sgpr("A2AShardCounter"), src1=1, comment="last segment?"))
+      module.add(SCBranchSCC1(labelName=lastLabel.getLabelName(), comment="nothing to switch to"))
+      module.add(self.a2aSwitchSegment(kernel, tPA, tPB, stepBack))
+      module.add(SBranch(labelName=targetLabel.getLabelName(), comment="read the next segment"))
+
+    switch()
+    if skipLabel:
+      module.add(skipLabel)
+      switch()
     module.add(lastLabel)
     return module
+
+  def a2aLoopLabel(self, kernel, name, nta=0, ntb=0):
+    """Label <name><loop index char>[_NTA<nta>_NTB<ntb>] of the unrolled loop."""
+    loopChar = self.states.indexChars[kernel["ProblemType"]["IndicesSummation"][self.states.unrollIdx]]
+    strNtab  = "" if kernel["AdaptiveGemmNTAB"] == 0 else "_NTA%s_NTB%s" % (nta, ntb)
+    return Label(self.rapLabel("%s%s%s" % (name, loopChar, strNtab)), "")
+
+  def a2aLoopSkipLabel(self, kernel, nta=0, ntb=0):
+    """Entry of the copy of the segment switch that a skipped unrolled loop branches to,
+    or None where the skip branches to the loop end."""
+    if kernel["ProblemType"]["FusedA2A"] != "A2AGemm" or self.states.asmCaps["HasSAtomic"]:
+      return None
+    assert self.states.unrollLoopCopies == 1, "A2AGemm loop skip copy needs one unrolled-loop copy"
+    return self.a2aLoopLabel(kernel, "LoopSkip", nta, ntb)
 
   def a2aPrefetchSegment(self, kernel, tPA, tPB, idxPgr, skipLabel):
     """Before prefetch batch idxPgr: once the current segment's reads have all been issued,
@@ -11470,9 +11492,7 @@ class KernelWriterAssembly(KernelWriter):
 
   def a2aSecondCopyLabel(self, kernel, nta=0, ntb=0):
     """Start of the second unrolled-loop copy, entered by a segment switch at the first copy's exit."""
-    loopChar = self.states.indexChars[kernel["ProblemType"]["IndicesSummation"][self.states.unrollIdx]]
-    strNtab  = "" if kernel["AdaptiveGemmNTAB"] == 0 else "_NTA%s_NTB%s" % (nta, ntb)
-    return Label(self.rapLabel("LoopCopy2%s%s" % (loopChar, strNtab)), "")
+    return self.a2aLoopLabel(kernel, "LoopCopy2", nta, ntb)
 
   def a2aSubRoundIdx(self, kernel, dstSgpr):
     """dstSgpr = sub-round of the round about to start, from the shard counter
@@ -11598,7 +11618,7 @@ class KernelWriterAssembly(KernelWriter):
           remainPgr = endCounter - 1
           jumpLabel = Label(self.rapLabel("NoGlobalLoadLoop_%d"%remainPgr), "")
           if kernel["ProblemType"]["FusedA2A"] == "A2AGemm":
-            jumpLabel = loopLabelEnd
+            jumpLabel = self.a2aLoopSkipLabel(kernel, nta, ntb) or loopLabelEnd
           module.add(SCBranchSCC1(labelName=jumpLabel.getLabelName(), \
                     comment="do not enter Loop%s"%loopChar ))
         else:
@@ -11612,6 +11632,7 @@ class KernelWriterAssembly(KernelWriter):
           if kernel["PrefetchGlobalRead"]==2 and (not kernel["SuppressNoLoadLoop"]) and kernel["ExpandPointerSwap"]:
             # PGR=2 and EPS and no SuppressNoLoadLoop case, need to jump to EvenExit
             jumpLabel = Label(self.rapLabel("LoopEnd%s_evenexit%s%s"%(loopChar, strNta, strNtb)), "" )
+          jumpLabel = self.a2aLoopSkipLabel(kernel, nta, ntb) or jumpLabel
 
         if self._needsLoopSkipPGRSync(kernel):
           # The token planner walks the loop body linearly, so the first NGLL is

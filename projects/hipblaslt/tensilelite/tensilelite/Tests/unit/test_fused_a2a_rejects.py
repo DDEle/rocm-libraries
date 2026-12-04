@@ -223,6 +223,12 @@ def test_a2a_gemm_gfx1250_is_accepted(_gp_gfx942, gfx1250_iim, assembler, capsys
     ({"UseSubtileImpl": True}, "UseSubtileImpl with FusedA2A=A2AGemm is not implemented on gfx1250"),
     ({"HalfPLR": 1}, "HalfPLR and TDMSplit with FusedA2A=A2AGemm are not implemented on gfx1250"),
     ({"TDMSplit": True}, "HalfPLR and TDMSplit with FusedA2A=A2AGemm are not implemented on gfx1250"),
+    ({"ClusterDim": [2, 1]},
+     "ClusterDim and PrefetchGL2 with FusedA2A=A2AGemm are not implemented on gfx1250"),
+    ({"PrefetchGL2": 2},
+     "ClusterDim and PrefetchGL2 with FusedA2A=A2AGemm are not implemented on gfx1250"),
+    ({"TDMIterateMode": 1}, "requires A and B on one wave-separated descriptor set without iterate mode"),
+    ({"TDMIterateMode": 2}, "requires A and B on one wave-separated descriptor set without iterate mode"),
 ])
 def test_a2a_gemm_gfx1250_rejects(_gp_gfx942, gfx1250_iim, assembler, capsys, overrides, msg):
     sol, out = _derive(gfx1250_iim, assembler, capsys, mode="A2AGemm",

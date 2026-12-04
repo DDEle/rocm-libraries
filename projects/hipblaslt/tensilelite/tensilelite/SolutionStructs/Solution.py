@@ -2960,11 +2960,7 @@ class Solution(collections.abc.Mapping):
 
     fusedA2A = state["ProblemType"]["FusedA2A"]
     if fusedA2A != "Disabled":
-      if fusedA2A == "GemmA2A" and isa[:2] not in ((9, 4), (9, 5), (12, 5)):
-        reject(state, printRejectionReason,
-               "FusedA2A=GemmA2A requires a gfx94x/gfx95x/gfx1250 ISA")
-        return
-      if fusedA2A != "GemmA2A" and isa[:2] not in ((9, 4), (9, 5), (12, 5)):
+      if isa[:2] not in ((9, 4), (9, 5), (12, 5)):
         reject(state, printRejectionReason,
                "FusedA2A=%s requires a gfx94x/gfx95x/gfx1250 ISA" % fusedA2A)
         return
@@ -3024,6 +3020,10 @@ class Solution(collections.abc.Mapping):
         if state["HalfPLR"] or state["TDMSplit"]:
           reject(state, printRejectionReason,
                  "HalfPLR and TDMSplit with FusedA2A=A2AGemm are not implemented on gfx1250")
+          return
+        if state["ClusterDim"] != [1, 1] or state["PrefetchGL2"]:
+          reject(state, printRejectionReason,
+                 "ClusterDim and PrefetchGL2 with FusedA2A=A2AGemm are not implemented on gfx1250")
           return
       if not state["ProblemType"]["DataTypeB"].isBFloat16():
         reject(state, printRejectionReason, "FusedA2A=A2AGemm requires a bf16 B")
@@ -5428,6 +5428,11 @@ class Solution(collections.abc.Mapping):
               if state["ProblemType"]["TLUA"]:
                 reject(state, printRejectionReason,
                        "TDMIterateMode A requires TLUA to be False")
+                return
+              if state["ProblemType"]["FusedA2A"] == "A2AGemm":
+                reject(state, printRejectionReason,
+                       "FusedA2A=A2AGemm with TDM loads requires A and B on one wave-separated "
+                       "descriptor set without iterate mode")
                 return
               state["_TDMIterateModeA"] = True
             else:

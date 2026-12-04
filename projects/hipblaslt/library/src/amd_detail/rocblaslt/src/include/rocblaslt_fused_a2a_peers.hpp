@@ -42,15 +42,18 @@ namespace rocblaslt
         return false;
     }
 
-    // True if every entry but `rank` is complete or all null, and one is complete when world > 1.
-    inline bool
-        prologueSdmaQueuesValid(const hipblasLtSdmaQueue_t* queues, uint32_t world, uint32_t rank)
+    // True if every entry but `rank` is complete or, with `mayShare`, all null, and one is
+    // complete when world > 1.
+    inline bool prologueSdmaQueuesValid(const hipblasLtSdmaQueue_t* queues,
+                                        uint32_t                    world,
+                                        uint32_t                    rank,
+                                        bool                        mayShare)
     {
         bool remote = false;
         for(uint32_t j = 0; j < world; ++j)
         {
             const hipblasLtSdmaQueue_t& q = queues[j];
-            if(j == rank || sdmaQueueEmpty(q))
+            if(j == rank || (mayShare && sdmaQueueEmpty(q)))
                 continue;
             if(q.queueBuf == nullptr || q.rptr == nullptr || q.wptr == nullptr
                || q.doorbell == nullptr)

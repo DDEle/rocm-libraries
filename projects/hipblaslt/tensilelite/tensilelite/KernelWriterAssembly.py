@@ -10362,8 +10362,8 @@ class KernelWriterAssembly(KernelWriter):
 
     Wave 0 of every feature-tile-0 work-group draws one ticket and broadcasts it
     to its work-group through LDS. The work-group that draws ticket 0 enqueues:
-    its wave w serves peer queues w, w + numWaves, ... Queues with a null queueBuf
-    share the ring of the highest queue with one (a2aRingShare); the wave serving
+    its wave w serves peer queues w, w + numWaves, ... On gfx1250, queues with a null
+    queueBuf share the ring of the highest queue with one (a2aRingShare); the wave serving
     that queue places every queue on the ring, in queue order, in its stead.
 
     Batch 0 places batches 0 and 1, batch k > 0 places batch k+1, and the last
@@ -10454,13 +10454,17 @@ class KernelWriterAssembly(KernelWriter):
     module.add(SSubU32(dst=sgpr(nq), src0=sgpr("A2AW"), src1=1, comment="W - 1"))
     module.add(SCmpGeU32(src0=sgpr(wave), src1=sgpr(nq), comment="wave index >= W-1?"))
     module.add(SCBranchSCC1(labelName=skipLabel.getLabelName(), comment="no queue for this wave"))
-    shMask = self.sgprPool.checkOut(1, tag="a2aElect_shareMask", preventOverflow=False)
-    shHost = self.sgprPool.checkOut(1, tag="a2aElect_shareHost", preventOverflow=False)
-    module.add(self.a2aRingShare(kernel, nq, shMask, shHost))
+    share  = not self.states.asmCaps["HasSAtomic"]
+    shMask = shHost = None
+    if share:
+      shMask = self.sgprPool.checkOut(1, tag="a2aElect_shareMask", preventOverflow=False)
+      shHost = self.sgprPool.checkOut(1, tag="a2aElect_shareHost", preventOverflow=False)
+      module.add(self.a2aRingShare(kernel, nq, shMask, shHost))
     module.add(SMovB32(dst=sgpr(data), src=sgpr(wave), comment="queue = wave index"))
-    self.a2aSettleQueue(module, data, nq, shMask, shHost, numWaves)
-    module.add(SCmpGeU32(src0=sgpr(data), src1=sgpr(nq), comment="queue >= W-1?"))
-    module.add(SCBranchSCC1(labelName=skipLabel.getLabelName(), comment="no queue for this wave"))
+    if share:
+      self.a2aSettleQueue(module, data, nq, shMask, shHost, numWaves)
+      module.add(SCmpGeU32(src0=sgpr(data), src1=sgpr(nq), comment="queue >= W-1?"))
+      module.add(SCBranchSCC1(labelName=skipLabel.getLabelName(), comment="no queue for this wave"))
 
     lo       = iBSgpr
     nextLbl  = Label(self.labels.getNameInc("a2a_next_batch"), "advance to the next batch")
@@ -10474,29 +10478,32 @@ class KernelWriterAssembly(KernelWriter):
     queueLbl = Label(self.labels.getNameInc("a2a_place_queue"), "one of this wave's queues")
     module.add(queueLbl)
     module.add(self.a2aEnqueue(kernel, tPB, data, lo, shMask, shHost))
-    stepLbl  = Label(self.labels.getNameInc("a2a_own_step"), "")
-    chainEnd = Label(self.labels.getNameInc("a2a_shared_ring_done"), "")
-    nextQ    = self.sgprPool.checkOut(1, tag="a2aElect_nextQueue", preventOverflow=False)
-    module.add(SBitcmp1B32(src0=sgpr(shMask), src1=sgpr(data), comment="queue on the shared ring?"))
-    module.add(SCBranchSCC0(labelName=stepLbl.getLabelName()))
-    module.add(SAddU32(dst=sgpr(nextQ), src0=sgpr(data), src1=1))
-    module.add(SBfmB32(dst=sgpr(nextQ), src0=sgpr(nextQ), src1=0, comment="queues <= this one"))
-    module.add(SAndN2B32(dst=sgpr(nextQ), src0=sgpr(shMask), src1=sgpr(nextQ)))
-    module.add(SFf1B32(dst=sgpr(nextQ), src=sgpr(nextQ), comment="next queue on the shared ring"))
-    module.add(SCmpGeU32(src0=sgpr(nextQ), src1=sgpr(nq), comment="none?"))
-    module.add(SCBranchSCC1(labelName=chainEnd.getLabelName()))
-    module.add(SMovB32(dst=sgpr(data), src=sgpr(nextQ)))
-    module.add(SBranch(labelName=queueLbl.getLabelName(), comment="place it"))
-    self.sgprPool.checkIn(nextQ)
-    module.add(chainEnd)
-    module.add(SMovB32(dst=sgpr(data), src=sgpr(shHost), comment="back to this wave's queues"))
-    module.add(stepLbl)
+    if share:
+      stepLbl  = Label(self.labels.getNameInc("a2a_own_step"), "")
+      chainEnd = Label(self.labels.getNameInc("a2a_shared_ring_done"), "")
+      nextQ    = self.sgprPool.checkOut(1, tag="a2aElect_nextQueue", preventOverflow=False)
+      module.add(SBitcmp1B32(src0=sgpr(shMask), src1=sgpr(data), comment="queue on the shared ring?"))
+      module.add(SCBranchSCC0(labelName=stepLbl.getLabelName()))
+      module.add(SAddU32(dst=sgpr(nextQ), src0=sgpr(data), src1=1))
+      module.add(SBfmB32(dst=sgpr(nextQ), src0=sgpr(nextQ), src1=0, comment="queues <= this one"))
+      module.add(SAndN2B32(dst=sgpr(nextQ), src0=sgpr(shMask), src1=sgpr(nextQ)))
+      module.add(SFf1B32(dst=sgpr(nextQ), src=sgpr(nextQ), comment="next queue on the shared ring"))
+      module.add(SCmpGeU32(src0=sgpr(nextQ), src1=sgpr(nq), comment="none?"))
+      module.add(SCBranchSCC1(labelName=chainEnd.getLabelName()))
+      module.add(SMovB32(dst=sgpr(data), src=sgpr(nextQ)))
+      module.add(SBranch(labelName=queueLbl.getLabelName(), comment="place it"))
+      self.sgprPool.checkIn(nextQ)
+      module.add(chainEnd)
+      module.add(SMovB32(dst=sgpr(data), src=sgpr(shHost), comment="back to this wave's queues"))
+      module.add(stepLbl)
     module.add(SAddU32(dst=sgpr(data), src0=sgpr(data), src1=numWaves, comment="next queue of this wave"))
-    self.a2aSettleQueue(module, data, nq, shMask, shHost, numWaves)
+    if share:
+      self.a2aSettleQueue(module, data, nq, shMask, shHost, numWaves)
     module.add(SCmpLtU32(src0=sgpr(data), src1=sgpr(nq), comment="queue < W-1?"))
     module.add(SCBranchSCC1(labelName=queueLbl.getLabelName(), comment="place it"))
     module.add(SMovB32(dst=sgpr(data), src=sgpr(wave), comment="queue = wave index"))
-    self.a2aSettleQueue(module, data, nq, shMask, shHost, numWaves)
+    if share:
+      self.a2aSettleQueue(module, data, nq, shMask, shHost, numWaves)
     module.add(SCmpLgU32(src0=sgpr(lo), src1=sgpr("A2ABlockLo"), comment="placed the next batch?"))
     module.add(SCBranchSCC1(labelName=skipLabel.getLabelName(), comment="done"))
     hi = self.sgprPool.checkOut(1, tag="a2aElect_hi", preventOverflow=False)
@@ -10507,8 +10514,9 @@ class KernelWriterAssembly(KernelWriter):
     self.sgprPool.checkIn(data)
     self.sgprPool.checkIn(nq)
     self.sgprPool.checkIn(wave)
-    self.sgprPool.checkIn(shMask)
-    self.sgprPool.checkIn(shHost)
+    if share:
+      self.sgprPool.checkIn(shMask)
+      self.sgprPool.checkIn(shHost)
     module.add(skipLabel)
     return module
 
@@ -10677,19 +10685,22 @@ class KernelWriterAssembly(KernelWriter):
     module.add(SAddU32(dst=sgpr(srank), src0=sgpr(srank), src1=1, comment="myRank + 1"))
     module.add(SAddU32(dst=sgpr(srank), src0=sgpr(srank), src1=sgpr(qSgpr),
                        comment="s = myRank + 1 + i, below 2W"))
-    rrank   = self.sgprPool.checkOut(1, tag="a2aEnq_ringRank", preventOverflow=False)
-    ownRing = Label(self.labels.getNameInc("a2a_own_ring"), "")
-    module.add(SMovB32(dst=sgpr(rrank), src=sgpr(srank), comment="ring rank r = s"))
-    module.add(SBitcmp1B32(src0=sgpr(shareMaskSgpr), src1=sgpr(qSgpr), comment="on the shared ring?"))
-    module.add(SCBranchSCC0(labelName=ownRing.getLabelName()))
-    module.add(SSubU32(dst=sgpr(rrank), src0=sgpr(srank), src1=sgpr(qSgpr), comment="myRank + 1"))
-    module.add(SAddU32(dst=sgpr(rrank), src0=sgpr(rrank), src1=sgpr(shareHostSgpr),
-                       comment="r = myRank + 1 + host"))
-    module.add(ownRing)
-    module.add(SSubU32(dst=sgpr(peerGrp), src0=sgpr(rrank), src1=sgpr("A2AW"), comment="r - W"))
-    module.add(SCmpGeU32(src0=sgpr(rrank), src1=sgpr("A2AW"), comment="r >= W?"))
-    module.add(SCSelectB32(dst=sgpr(rrank), src0=sgpr(peerGrp), src1=sgpr(rrank),
-                           comment="wrap r once at W"))
+    rrank, rname = srank, "s"
+    if shareMaskSgpr is not None:
+      rname = "r"
+      rrank   = self.sgprPool.checkOut(1, tag="a2aEnq_ringRank", preventOverflow=False)
+      ownRing = Label(self.labels.getNameInc("a2a_own_ring"), "")
+      module.add(SMovB32(dst=sgpr(rrank), src=sgpr(srank), comment="ring rank r = s"))
+      module.add(SBitcmp1B32(src0=sgpr(shareMaskSgpr), src1=sgpr(qSgpr), comment="on the shared ring?"))
+      module.add(SCBranchSCC0(labelName=ownRing.getLabelName()))
+      module.add(SSubU32(dst=sgpr(rrank), src0=sgpr(srank), src1=sgpr(qSgpr), comment="myRank + 1"))
+      module.add(SAddU32(dst=sgpr(rrank), src0=sgpr(rrank), src1=sgpr(shareHostSgpr),
+                         comment="r = myRank + 1 + host"))
+      module.add(ownRing)
+      module.add(SSubU32(dst=sgpr(peerGrp), src0=sgpr(rrank), src1=sgpr("A2AW"), comment="r - W"))
+      module.add(SCmpGeU32(src0=sgpr(rrank), src1=sgpr("A2AW"), comment="r >= W?"))
+      module.add(SCSelectB32(dst=sgpr(rrank), src0=sgpr(peerGrp), src1=sgpr(rrank),
+                             comment="wrap r once at W"))
     module.add(SSubU32(dst=sgpr(peerGrp), src0=sgpr(srank), src1=sgpr("A2AW"),
                        comment="s - W"))
     module.add(SCmpGeU32(src0=sgpr(srank), src1=sgpr("A2AW"), comment="s >= W?"))
@@ -10737,10 +10748,10 @@ class KernelWriterAssembly(KernelWriter):
             wavewidth=kernel["WavefrontSize"], doRemainder=False,
             comment="GK = ceil(count / NG)"))
       module.add(SMulI32(dst=sgpr(peerGrp), src0=sgpr(rrank), src1=PEER_GROUP_BYTES,
-                         comment="peer group offset = r * %u" % PEER_GROUP_BYTES))
+                         comment="peer group offset = %s * %u" % (rname, PEER_GROUP_BYTES)))
       module.add(SLShiftLeftB32(dst=sgpr(curOff), shiftHex=int(log2(CURSOR_PAIR_BYTES)),
                                 src=sgpr(rrank),
-                                comment="cursor pair offset = r * %u" % CURSOR_PAIR_BYTES))
+                                comment="cursor pair offset = %s * %u" % (rname, CURSOR_PAIR_BYTES)))
       module.add(VMovB32(dst=vgpr(vGK), src=sgpr(gk), comment="GK -> packet state"))
       module.add(VWritelaneB32(dst=vgpr(vGK), src0=sgpr(size), src1=1, comment="NG -> lane 1"))
     self.vgprPool.checkIn(tmpVgpr)
@@ -10768,9 +10779,12 @@ class KernelWriterAssembly(KernelWriter):
     sTmp  = self.sgprPool.checkOut(1, tag="a2aEnq_baseTmp", preventOverflow=False)
     sOff  = self.sgprPool.checkOutAligned(2, 2, tag="a2aEnq_baseOff", preventOverflow=False)
     sAddr = self.sgprPool.checkOutAligned(2, 2, tag="a2aEnq_baseAddr", preventOverflow=False)
-    module.add(SMulI32(dst=sgpr(sTmp), src0=sgpr(srank), src1=PEER_GROUP_BYTES,
-                       comment="data peer group offset = s * %u" % PEER_GROUP_BYTES))
-    module.add(peerLoad(ring.groupImm, SLoadB64, sgpr(sAddr, 2), sTmp, OFF_bufPtr,
+    dataGrp = peerGrp
+    if rrank != srank:
+      dataGrp = sTmp
+      module.add(SMulI32(dst=sgpr(sTmp), src0=sgpr(srank), src1=PEER_GROUP_BYTES,
+                         comment="data peer group offset = s * %u" % PEER_GROUP_BYTES))
+    module.add(peerLoad(ring.groupImm, SLoadB64, sgpr(sAddr, 2), dataGrp, OFF_bufPtr,
                         "peer B base"))
     module.add(peerLoad(ring.groupImm, SLoadB64, sgpr(sOff, 2), peerGrp, OFF_queueBuf,
                         "queueBuf pointer"))
@@ -11025,7 +11039,7 @@ class KernelWriterAssembly(KernelWriter):
         eOff    = self.sgprPool.checkOut(1, tag="a2aEnq_earlyCursorOff", preventOverflow=False)
         module.add(SLShiftLeftB32(dst=sgpr(eOff), shiftHex=int(log2(CURSOR_PAIR_BYTES)),
                                   src=sgpr(rrank),
-                                  comment="cursor pair offset = r * %u" % CURSOR_PAIR_BYTES))
+                                  comment="cursor pair offset = %s * %u" % (rname, CURSOR_PAIR_BYTES)))
         self.a2aOneLane(kernel, module, lambda m: ring.emitEarlyDoorbell(
             m, self, peerGrp, "FusedCounterPtr", eOff, cur, pending, scratchS=scratch))
         self.sgprPool.checkIn(eOff)
@@ -11042,13 +11056,15 @@ class KernelWriterAssembly(KernelWriter):
     curOff = self.sgprPool.checkOut(1, tag="a2aEnq_cursorOff2", preventOverflow=False)
     module.add(SLShiftLeftB32(dst=sgpr(curOff), shiftHex=int(log2(CURSOR_PAIR_BYTES)),
                               src=sgpr(rrank),
-                              comment="cursor pair offset = r * %u" % CURSOR_PAIR_BYTES))
+                              comment="cursor pair offset = %s * %u" % (rname, CURSOR_PAIR_BYTES)))
     self.a2aOneLane(kernel, module, lambda m: ring.emitSubmitPacket(
         m, self, peerGrp, "FusedCounterPtr", curOff, cur, pending, turnAtOrPast=True))
     self.sgprPool.checkIn(curOff)
 
-    for reg in (nLeft, rowC, gk, nBlk, row, pending, cur, pLeft, peerGrp, srank, rrank):
+    for reg in (nLeft, rowC, gk, nBlk, row, pending, cur, pLeft, peerGrp, srank):
       self.sgprPool.checkIn(reg)
+    if rrank != srank:
+      self.sgprPool.checkIn(rrank)
     if gfx1250:
       self.sgprPool.checkIn(blkMask)
       self.vgprPool.checkIn(vSig)

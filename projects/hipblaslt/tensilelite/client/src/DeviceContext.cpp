@@ -278,6 +278,15 @@ namespace TensileLite
                        q ? (void*)q->Queue_write_ptr_aql : nullptr,
                        q ? (void*)q->Queue_DoorBell_aql : nullptr};
             }
+            if(mode == FusedA2A::A2AGemm && world > 1)
+            {
+                bool remote = false;
+                for(size_t j = 0; j < world; j++)
+                    remote = remote || (j != rank && devices[rank]->sdmaQueues[j]);
+                if(!remote)
+                    throw std::runtime_error(
+                        concatenate("[fused-a2a] device ", rank, " has no SDMA queue to a peer."));
+            }
 #endif
             scratch.fusedA2ACounter = scratch.Synchronizer;
             scratch.fusedA2AMyRank  = (uint32_t)rank;

@@ -471,10 +471,15 @@ namespace
             = {none, fakeQueue(0x10000), none, fakeQueue(0x20000)};
         const hipblasLtSdmaQueue_t allEmpty[4] = {fakeQueue(0x10000), none, none, none};
         const hipblasLtSdmaQueue_t oneHalf[4]  = {none, fakeQueue(0x10000), partial, none};
-        EXPECT_TRUE(rocblaslt::prologueSdmaQueuesValid(someEmpty, 4, 0));
-        EXPECT_FALSE(rocblaslt::prologueSdmaQueuesValid(allEmpty, 4, 0));
-        EXPECT_FALSE(rocblaslt::prologueSdmaQueuesValid(oneHalf, 4, 0));
-        EXPECT_TRUE(rocblaslt::prologueSdmaQueuesValid(&none, 1, 0));
+        const hipblasLtSdmaQueue_t complete[4]
+            = {none, fakeQueue(0x10000), fakeQueue(0x20000), fakeQueue(0x30000)};
+        EXPECT_TRUE(rocblaslt::prologueSdmaQueuesValid(someEmpty, 4, 0, true));
+        EXPECT_FALSE(rocblaslt::prologueSdmaQueuesValid(allEmpty, 4, 0, true));
+        EXPECT_FALSE(rocblaslt::prologueSdmaQueuesValid(oneHalf, 4, 0, true));
+        EXPECT_TRUE(rocblaslt::prologueSdmaQueuesValid(&none, 1, 0, true));
+        EXPECT_FALSE(rocblaslt::prologueSdmaQueuesValid(someEmpty, 4, 0, false));
+        EXPECT_TRUE(rocblaslt::prologueSdmaQueuesValid(complete, 4, 0, false));
+        EXPECT_TRUE(rocblaslt::prologueSdmaQueuesValid(&none, 1, 0, false));
     }
 
     TEST(FusedA2AEmptyQueues_pre_checkin, DirectRanksAreSelfAndSameCard)

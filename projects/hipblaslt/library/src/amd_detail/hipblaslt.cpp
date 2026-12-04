@@ -609,7 +609,11 @@ namespace
                 return HIPBLAS_STATUS_INVALID_VALUE;
             }
             if(!rocblaslt::prologueSdmaQueuesValid(
-                   desc->a2a_queues.data(), world, handle->device_comm_rank))
+                   desc->a2a_queues.data(),
+                   world,
+                   handle->device_comm_rank,
+                   rocblaslt_internal_get_arch_name(handle->device).find("gfx1250")
+                       != std::string::npos))
             {
                 log_error(__func__,
                           "all-to-all SDMA queue array has an incomplete entry or no remote queue");

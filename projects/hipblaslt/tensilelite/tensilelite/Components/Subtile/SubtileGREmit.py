@@ -647,7 +647,7 @@ def _preShuffledKStepBytes(tileInfo, offsetK):
   return scaled
 
 
-def _grComputeOffset_legacy(module, writer, tileInfo, colId, rowId, output):
+def _grComputeOffset_legacy(module, writer, tileInfo, colId, rowId, output, strideRef=None):
   tc = tileInfo.tc
   bpeBits = int(8*tileInfo.bpe)
   tmpVgpr = writer.vgprPool.checkOut(2, tag="_grComputeOffset_legacy_tmpVgpr")
@@ -662,16 +662,18 @@ def _grComputeOffset_legacy(module, writer, tileInfo, colId, rowId, output):
     module.add(VLShiftLeftB32(dst=vgpr(tmpVgpr), shiftHex=hex(subIterKBytes.bit_length()-1),
                               src=vgpr(rowId), comment="%s: rowId * subIterKBytes"%tc))
   else:
-    strideRef = "StrideA0I" if tc == 'A' else "StrideB1J"
+    if strideRef is None:
+      strideRef = "StrideA0I" if tc == 'A' else "StrideB1J"
     module.add(VMulLOU32(dst=vgpr(tmpVgpr), src0=sgpr(strideRef), src1=vgpr(rowId), comment="%s: rowId * stride"%tc))
     module.add(VLShiftLeftB32(dst=vgpr(tmpVgpr), shiftHex=hex(bpeBits.bit_length()-1), src=vgpr(tmpVgpr), comment="%s: rowId*stride*bpe"%tc))
     module.add(VLShiftRightB32(dst=vgpr(tmpVgpr), shiftHex=hex(3), src=vgpr(tmpVgpr), comment="to bytes"))
   module.add(VAddU32(dst=vgpr(output), src0=vgpr(colBytes), src1=vgpr(tmpVgpr), comment="%s: GR row_offset"%tc))
   writer.vgprPool.checkIn(tmpVgpr)
 
-def _grComputeSubtileOffsets_legacy(writer, module, tileInfo):
+def _grComputeSubtileOffsets_legacy(writer, module, tileInfo, strideRef=None):
   tc = tileInfo.tc
-  strideRef = "StrideA0I" if tc == 'A' else "StrideB1J"
+  if strideRef is None:
+    strideRef = "StrideA0I" if tc == 'A' else "StrideB1J"
   subtile_size = tileInfo.subtileShape[0]*tileInfo.mmaTileShape[0]
   rowOffset = math.ceil(tileInfo.numGRPerSubtile*tileInfo.loadRatioGR*subtile_size)
   s_stride = int(rowOffset * tileInfo.bpe)
@@ -719,6 +721,11 @@ def _grComputeRowPartition_legacy(module, kernel, writer, tileInfo, waveId, rowO
 def _grComputeAllOffsets_legacy(module, writer, tileInfo, colId, rowId, rowOffset):
   module.add(VAddU32(dst=vgpr(rowOffset), src0=vgpr(rowId), src1=vgpr(rowOffset), comment="%s: row offset"%tileInfo.tc))
   _grComputeOffset_legacy(module, writer, tileInfo, colId, rowOffset, tileInfo.sharedVgprGROffset[0])
+  if tileInfo.tc == 'B' and writer.states.a2aGatherGROffsetB is not None:
+    assert len(tileInfo.sharedVgprGROffset) == 1 and not tileInfo.isPreShuffled, \
+      "A2AGemm gather layout needs one B GR offset VGPR"
+    _grComputeOffset_legacy(module, writer, tileInfo, colId, rowOffset, writer.states.a2aGatherGROffsetB,
+                            strideRef="SizesSum+%u" % writer.states.unrollIdx)
   for i in range(1, len(tileInfo.sharedVgprGROffset)):
     subtileSize = tileInfo.subtileShape[0] * tileInfo.mmaTileShape[0]
     offset = math.ceil(subtileSize * tileInfo.loadRatioGR)

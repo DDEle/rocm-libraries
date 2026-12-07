@@ -381,6 +381,8 @@ class StateValues:
   # agpr file (subtile kernels with MIWaveTile0*MIWaveTile1 > agprs/4).  These are
   # live from the MFMA loop through the epilogue, so no store path may use them.
   subtileSpilledDRanges: list            = field(default_factory=list)
+  # B's per-lane global read offset at the gather buffer's row pitch K (FusedA2A: A2AGemm).
+  a2aGatherGROffsetB: int                = None
   totalVgprs: int                        = 0
   totalSgprs: int                        = 0
   lastValuAB: int                        = 0
@@ -5729,6 +5731,9 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       module.addComment("Allocating v%s for %s GR"%(str(tileInfo.sharedVgprGROffset), tileInfo.tc))
       module.addComment("Allocating v%s for %s LR"%(str(tileInfo.sharedVgprLROffset), tileInfo.tc))
       module.addComment("Allocating v%s for %s LR Swap"%(str(tileInfo.sharedVgprLROffsetSwap), tileInfo.tc))
+    if kernel["ProblemType"]["FusedA2A"] == "A2AGemm":
+      self.states.a2aGatherGROffsetB = self.vgprPool.checkOut(1, tag="a2aGatherGROffsetB")
+      module.addComment("Allocating v[%u] for B GR in the gather buffer" % self.states.a2aGatherGROffsetB)
 
     # Re-base Address{A,B} before this iteration's in-place offset adds (tile
     # offset + StreamK K-offset + main-loop advance).
@@ -5852,6 +5857,9 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       if tileInfo is None:
         continue
       tileInfo.deallocOffsetRegisters(self, kernel)
+    if self.states.a2aGatherGROffsetB is not None:
+      self.vgprPool.checkIn(self.states.a2aGatherGROffsetB)
+      self.states.a2aGatherGROffsetB = None
 
     # For subtile kernels, free SGPRs that were only needed during the main loop
     self.states.storeAlign8 = False

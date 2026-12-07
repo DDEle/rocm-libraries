@@ -84,6 +84,7 @@ from .Components.GlobalWriteBatch import GlobalWriteBatchWriter, emitFusedA2AGat
 from .Components.Signature import FUSED_A2A_A2AGEMM_DONE_OFFSET, FUSED_A2A_A2AGEMM_FLAG_OFFSET, \
     FUSED_A2A_CURSOR_BYTES, FUSED_A2A_DRAIN_SEND, FUSED_A2A_GATHER_KEEP, FUSED_A2A_LINE_BYTES, \
     FUSED_A2A_MAX_RANKS, PEER_GROUP_BYTES, fusedA2AKernArgLayout
+from .Components.Subtile.SubtileGREmit import _grComputeSubtileOffsets_legacy
 from .Components.SdmaPacketEmitter import ATOMIC_PACKET_DWORDS, COPY_DW_DST, COPY_DW_SRC, \
     COPY_PACKET_DWORDS, SdmaPacketEmitter
 from .Components.SdmaRingEmitter import CURSOR_PAIR_BYTES, OFF_bufPtr, OFF_flagPtr, OFF_queueBuf, \
@@ -9992,6 +9993,7 @@ class KernelWriterAssembly(KernelWriter):
     assert not kernel["SuppressNoLoadLoop"], "A2AGemm segment switches need SuppressNoLoadLoop=0"
     assert not (kernel["UnrollLoopSwapGlobalReadOrder"] and kernel["AdaptiveGemmNTAB"]), \
       "A2AGemm segment switches need AdaptiveGemmNTAB=0 with UnrollLoopSwapGlobalReadOrder"
+    self.a2aAssertGatherLayoutFamily(kernel)
     layout = fusedA2AKernArgLayout()
     base   = self.states.fusedA2AKernArgBase
     module.add(self.argLoader.loadKernArg("A2AW", "KernArgAddress",
@@ -10015,9 +10017,13 @@ class KernelWriterAssembly(KernelWriter):
     # holds B's tile offset until the gathered buffer is known.
     module.add(RegSet("s", "sgprA2ATileBaseA", self.sgprs["AddressA"]))
     module.add(RegSet("s", "sgprA2ATileBaseB", self.sgprs["AddressB"]))
-    module.add(SSubU32(dst=sgpr("A2ATileBaseA+0"), src0=sgpr("SrdB+0"), src1=sgpr("AddressB+0"),
-                       comment="B tile offset"))
-    module.add(SSubBU32(dst=sgpr("A2ATileBaseA+1"), src0=sgpr("SrdB+1"), src1=sgpr("AddressB+1")))
+    module.add(SMulI32(dst=sgpr("A2ATileBaseA+0"), src0=sgpr("WorkGroup1"), src1=kernel["MacroTile1"],
+                       comment="first token of the tile"))
+    module.addModuleAsFlatItems(self.s_mul_u64_u32(sgpr("A2ATileBaseA+0"), sgpr("A2ATileBaseA+1"),
+        sgpr("A2ATileBaseA+0"), sgpr("SizesSum+%u" % self.states.unrollIdx),
+        comment="gathered B tile offset in elements"))
+    module.add(SLShiftLeftB64(dst=sgpr("A2ATileBaseA", 2), src=sgpr("A2ATileBaseA", 2),
+                              shiftHex=log2(int(tPB["bpeGR"])), comment="gathered B tile offset"))
     localB = self.sgprPool.checkOutAligned(2, 2, tag="a2aSetupSegments_localB", preventOverflow=False)
     module.add(SMovB64(dst=sgpr(localB, 2), src=sgpr("AddressB", 2), comment="this rank's B"))
     module.add(self.a2aRebaseAddressB(kernel, tPB))
@@ -10041,6 +10047,21 @@ class KernelWriterAssembly(KernelWriter):
     else:
       module.add(SMovB32(dst=sgpr("A2AShardCounter"), src=sgpr("A2AW"), comment="rounds = W"))
     return module
+
+  def a2aAssertGatherLayoutFamily(self, kernel):
+    """The [token, K] gather buffer is implemented for MT256x256x64 USI1 DTLA1 DTLB1 PGR2
+    NLCB1 EPS0 ULSGRO0 GRVWB8 WG32x8 only."""
+    family = {"MacroTile0": 256, "MacroTile1": 256, "DepthU": 64, "UseSubtileImpl": True,
+              "DirectToLdsA": True, "DirectToLdsB": True, "PrefetchGlobalRead": 2,
+              "UseGeneralizedNLCOneB": True, "ExpandPointerSwap": False,
+              "UnrollLoopSwapGlobalReadOrder": False, "GlobalReadVectorWidthB": 8,
+              "BufferLoad": True}
+    wrong = {k: kernel[k] for k, v in family.items() if kernel[k] != v}
+    assert not wrong, "A2AGemm [token, K] gather layout: unsupported %s" % wrong
+    assert list(kernel["WorkGroup"][:2]) == [32, 8], \
+      "A2AGemm [token, K] gather layout: unsupported WorkGroup %s" % kernel["WorkGroup"]
+    assert not kernel["ProblemType"]["TLUB"] and not self.states.use64bShadowLimit, \
+      "A2AGemm [token, K] gather layout needs TLU B = 0 and no 64-bit shadow limit"
 
   def a2aPrePadB(self, kernel, tPB):
     """Bytes defineAndResources subtracts from AddressB."""
@@ -10465,6 +10486,7 @@ class KernelWriterAssembly(KernelWriter):
     bpe       = int(tPB["bpeGR"])
     ldb       = self.strideRef("B", tPB["tileIdx"])
     nToken    = self.sizeRef(tPB["tileIdx"])
+    sizeK     = sgpr("SizesSum+%u" % self.states.unrollIdx)
     copyBytes = COPY_PACKET_DWORDS * 4
     prePad    = self.a2aPrePadB(kernel, tPB)
 
@@ -10595,13 +10617,11 @@ class KernelWriterAssembly(KernelWriter):
       module.add(self.argLoader.loadKernArg(sTmp, "KernArgAddress",
           sgprOffset=hex(fusedBase + layout["FusedMyRank"]), dword=1))
       module.add(SWaitCnt(kmcnt=0, comment="wait FusedMyRank"))
-      module.add(SMulI32(dst=sgpr(sTmp), src0=sgpr(sTmp), src1=nToken,
-                         comment="gathered segment myRank * nToken"))
+      dstCol = sTmp
     else:
-      module.add(SMulI32(dst=sgpr(sTmp), src0=sgpr(srank), src1=nToken,
-                         comment="gathered segment s * nToken"))
-    module.addModuleAsFlatItems(self.s_mul_u64_u32(sgpr(sOff), sgpr(sOff + 1), sgpr(sTmp),
-                                                   ldb, comment="destination row * ldb"))
+      dstCol = srank
+    module.addModuleAsFlatItems(self.s_mul_u64_u32(sgpr(sOff), sgpr(sOff + 1), sgpr(dstCol),
+                                                   ldb, comment="destination column = source rank * k_local"))
     module.add(SLShiftLeftB64(dst=sgpr(sOff, 2), src=sgpr(sOff, 2), shiftHex=log2(bpe),
                               comment="elements -> bytes"))
     module.add(SAddU32(dst=sgpr(sAddr), src0=sgpr("AddressB"), src1=prePad,
@@ -10625,12 +10645,16 @@ class KernelWriterAssembly(KernelWriter):
                        comment="the lane's block below the pass's first"))
     module.add(VMulU32U24(dst=vgpr(vLaneOff), src0=copyBytes, src1=vgpr(vLane),
                           comment="the lane's COPY offset"))
-    vTmp = self.vgprPool.checkOut(2, tag="a2aEnq_pitchSlice")
+    vTmp = self.vgprPool.checkOut(4, tag="a2aEnq_pitchSlice")
     module.add(VLShiftRightB32(dst=vgpr(vTmp), shiftHex=pkt.packetElementLog2 - log2(bpe), src=ldb,
                                comment="ldb in packet elements"))
     module.add(VLShiftLeftB32(dst=vgpr(vTmp + 1), shiftHex=log2(mt), src=vgpr(vTmp),
                               comment="slice = MT_token rows"))
-    pkt.emitBuildCopyPacketUniformV(module, vPkt, vTmp, vTmp + 1)
+    module.add(VLShiftRightB32(dst=vgpr(vTmp + 2), shiftHex=pkt.packetElementLog2 - log2(bpe), src=sizeK,
+                               comment="K in packet elements"))
+    module.add(VLShiftLeftB32(dst=vgpr(vTmp + 3), shiftHex=log2(mt), src=vgpr(vTmp + 2),
+                              comment="destination slice = MT_token rows"))
+    pkt.emitBuildCopyPacketUniformV(module, vPkt, vTmp, vTmp + 1, vTmp + 2, vTmp + 3)
     if subRounds > 1:
       module.add(VLShiftRightB32(dst=vgpr(vRectX), shiftHex=log2(subRounds), src=vgpr(vTmp),
                                  comment="rect_x = pitch / S"))
@@ -10662,6 +10686,7 @@ class KernelWriterAssembly(KernelWriter):
     vTok  = self.vgprPool.checkOut(1, tag="a2aEnq_tokenRow")
     vT    = self.vgprPool.checkOut(1, tag="a2aEnq_tmp")
     vOff  = self.vgprPool.checkOutAligned(2, 2, tag="a2aEnq_rowOffset")
+    vOffD = self.vgprPool.checkOutAligned(2, 2, tag="a2aEnq_dstRowOffset")
     vAddr = self.vgprPool.checkOutAligned(2, 2, tag="a2aEnq_ringAddr")
 
     module.add(SMovB32(dst=sgpr(pLeft), src=sgpr("A2ABlockCount"),
@@ -10743,22 +10768,24 @@ class KernelWriterAssembly(KernelWriter):
       module.add(SMovB64(dst=EXEC(), src=VCC(), comment="lanes holding a block"))
       module.add(VMulU32U24(dst=vgpr(vTok), src0=mt, src1=vgpr(vRow),
                             comment="token row = b * MT_token"))
-      module.add(VMulLOU32(dst=vgpr(vOff), src0=vgpr(vTok), src1=ldb, comment="token row * ldb lo"))
-      module.add(VMulHIU32(dst=vgpr(vOff + 1), src0=vgpr(vTok), src1=ldb, comment="token row * ldb hi"))
-      module.add(VLShiftLeftB64(dst=vgpr(vOff, 2), shiftHex=log2(bpe), src=vgpr(vOff, 2),
-                                comment="elements -> bytes"))
       if h > 0:
         module.add(VMulU32U24(dst=vgpr(vT), src0=h, src1=vgpr(vCol),
                               comment="sub-round column offset in bytes"))
-        module.add(VAddCOU32(dst=vgpr(vOff), dst1=VCC(), src0=vgpr(vOff), src1=vgpr(vT),
-                             comment="+ column offset"))
-        module.add(VAddCCOU32(dst=vgpr(vOff + 1), dst1=VCC(), src0=0, src1=vgpr(vOff + 1),
-                              src2=VCC(), comment="carry"))
-      for vBase, dw, what in ((vSrc0, COPY_DW_SRC, "src"), (vDst0, COPY_DW_DST, "dst")):
-        module.add(VAddCOU32(dst=vgpr(vPkt + dw), dst1=VCC(), src0=vgpr(vBase), src1=vgpr(vOff),
+      for vO, pitch, what in ((vOff, ldb, "ldb"), (vOffD, sizeK, "K")):
+        module.add(VMulLOU32(dst=vgpr(vO), src0=vgpr(vTok), src1=pitch, comment="token row * %s lo" % what))
+        module.add(VMulHIU32(dst=vgpr(vO + 1), src0=vgpr(vTok), src1=pitch, comment="token row * %s hi" % what))
+        module.add(VLShiftLeftB64(dst=vgpr(vO, 2), shiftHex=log2(bpe), src=vgpr(vO, 2),
+                                  comment="elements -> bytes"))
+        if h > 0:
+          module.add(VAddCOU32(dst=vgpr(vO), dst1=VCC(), src0=vgpr(vO), src1=vgpr(vT),
+                               comment="+ column offset"))
+          module.add(VAddCCOU32(dst=vgpr(vO + 1), dst1=VCC(), src0=0, src1=vgpr(vO + 1),
+                                src2=VCC(), comment="carry"))
+      for vBase, vO, dw, what in ((vSrc0, vOff, COPY_DW_SRC, "src"), (vDst0, vOffD, COPY_DW_DST, "dst")):
+        module.add(VAddCOU32(dst=vgpr(vPkt + dw), dst1=VCC(), src0=vgpr(vBase), src1=vgpr(vO),
                              comment="COPY %s base lo" % what))
         module.add(VAddCCOU32(dst=vgpr(vPkt + dw + 1), dst1=VCC(), src0=vgpr(vBase + 1),
-                              src1=vgpr(vOff + 1), src2=VCC(), comment="COPY %s base hi" % what))
+                              src1=vgpr(vO + 1), src2=VCC(), comment="COPY %s base hi" % what))
       module.add(VSubU32(dst=vgpr(vT), src0=nToken, src1=vgpr(vTok),
                          comment="tokens left from this block"))
       module.add(VMinI32(dst=vgpr(vT), src0=mt, src1=vgpr(vT),
@@ -10833,7 +10860,7 @@ class KernelWriterAssembly(KernelWriter):
       self.sgprPool.checkIn(reg)
     if subRounds > 1:
       self.vgprPool.checkIn(vCol)
-    for reg in (vAddr, vOff, vT, vTok, vRow, vPkt, vLaneOff, vRectX, vLaneStep, vLane,
+    for reg in (vAddr, vOffD, vOff, vT, vTok, vRow, vPkt, vLaneOff, vRectX, vLaneStep, vLane,
                 vGK, vDst0, vSrc0, vQBuf):
       self.vgprPool.checkIn(reg)
     return module
@@ -11139,23 +11166,23 @@ class KernelWriterAssembly(KernelWriter):
       module.add(SMinU32(dst=sgpr("A2AFeatIdx"), src0=sgpr("A2AFeatIdx"), src1=sgpr(rank),
                          comment="wrap the feature shard at W"))
 
-      # The gathered buffer holds the feature shards in rank order.
-      shiftsB = [("A2AFeatIdx", None)] + ([(h, True)] if subRounds > 1 else [])
-      module.add(self.a2aSegmentSrd(kernel, tPB, shiftsB, stepBack))
-      module.addComment0("iterations of the next segment")
-      module.add(scalarStaticDivideAndRemainder(qReg=iters, rReg=-1, dReg="A2AKLocal", divisor=depthU,
-                                                tmpSgprRes=ContinuousRegister(prod, 2), doRemainder=False))
-      module.add(SAddU32(dst=loopCounter, src0=loopCounter, src1=sgpr(iters),
-                         comment="count them into LoopCounterL"))
-
       if subRounds > 1:
         module.add(SLShiftLeftB32(dst=sgpr(rank), shiftHex=log2(subRounds),
                                   src=sgpr("A2AFeatIdx"), comment="feature shard * S"))
         module.add(SAddU32(dst=sgpr(rank), src0=sgpr(rank), src1=sgpr(h),
                            comment="feature sub-shard"))
-        module.add(self.a2aSegmentSrd(kernel, tPA, [(rank, None)], stepBack))
+        shard = rank
       else:
-        module.add(self.a2aSegmentSrd(kernel, tPA, [("A2AFeatIdx", None)], stepBack))
+        shard = "A2AFeatIdx"
+      # The gathered buffer holds source rank s's block in columns [s * k_local, (s+1) * k_local).
+      module.add(self.a2aSegmentSrd(kernel, tPB, [(shard, True)], stepBack))
+      module.add(self.a2aGatherPitchB(kernel, tPB))
+      module.addComment0("iterations of the next segment")
+      module.add(scalarStaticDivideAndRemainder(qReg=iters, rReg=-1, dReg="A2AKLocal", divisor=depthU,
+                                                tmpSgprRes=ContinuousRegister(prod, 2), doRemainder=False))
+      module.add(SAddU32(dst=loopCounter, src0=loopCounter, src1=sgpr(iters),
+                         comment="count them into LoopCounterL"))
+      module.add(self.a2aSegmentSrd(kernel, tPA, [(shard, None)], stepBack))
 
       nxt = rank
       module.add(SAddU32(dst=sgpr(nxt), src0=sgpr("A2AShardIdx"), src1=1,
@@ -11187,6 +11214,32 @@ class KernelWriterAssembly(KernelWriter):
       module.add(readyLabel)
       module.add(VMovB32(dst=vgpr("Serial"), src=sgpr(serial), comment="restore Serial lane 0"))
       module.add(SMovB64(dst=EXEC(), src=-1, comment="restore EXEC = full"))
+    module.add(VMovB32(dst=vgpr(self.states.b.tileInfo.sharedVgprGROffset[0]),
+                       src=vgpr(self.states.a2aGatherGROffsetB),
+                       comment="B GR offset at the gather buffer's row pitch K"))
+    return module
+
+  def a2aGatherPitchB(self, kernel, tPB):
+    """SrdB+2 and B's per-subtile row offsets at the gather buffer's row pitch K."""
+    module = Module("a2aGatherPitchB")
+    sizeK  = sgpr("SizesSum+%u" % self.states.unrollIdx)
+    mt     = kernel["MacroTile1"]
+    with self.allocTmpSgpr(1, tag="a2aGatherPitchB") as tmpSgprInfo:
+      t = tmpSgprInfo.idx
+      module.add(SMulI32(dst=sgpr(t), src0=sgpr("WorkGroup1"), src1=mt, comment="WG1 * MT1"))
+      module.add(SSubU32(dst=sgpr(t), src0=self.sizeRef(tPB["tileIdx"]), src1=sgpr(t),
+                         comment="tokens to the end"))
+      module.add(SMinU32(dst=sgpr(t), src0=sgpr(t), src1=mt, comment="tokens in the tile"))
+      module.add(SSubU32(dst=sgpr(t), src0=sgpr(t), src1=1, comment="last token row"))
+      module.add(SMulI32(dst=sgpr(t), src0=sgpr(t), src1=sizeK, comment="last token row * K"))
+      module.add(SAddU32(dst=sgpr(t), src0=sgpr(t), src1=kernel["DepthU"], comment="+ DepthU"))
+      module.add(SLShiftLeftB32(dst=sgpr("SrdB+2"), shiftHex=log2(int(tPB["bpeGR"])), src=sgpr(t),
+                                comment="buffer_load limit for B in the gather buffer"))
+    tileInfo = self.states.b.tileInfo
+    assert all(rl.is_sgpr for rl in tileInfo.localSubtilesRegister), \
+      "A2AGemm gather layout needs B's per-subtile row offsets in SGPRs"
+    _grComputeSubtileOffsets_legacy(self, module, tileInfo,
+                                    strideRef="SizesSum+%u" % self.states.unrollIdx)
     return module
 
   def a2aSegmentSrd(self, kernel, tP, shifts, stepBack):

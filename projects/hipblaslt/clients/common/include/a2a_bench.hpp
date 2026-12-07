@@ -98,6 +98,7 @@ namespace hipblaslt_bench
         void* recvPtrs[kRecvSlices][HIPBLASLT_DEVICE_COMM_MAX_WORLD] = {};
 
         // A2AGemm only. peerB[rank] aliases dB; the rest are IPC maps.
+        bool                             gatherKeep                             = false;
         void*                            dGather                                = nullptr;
         void*                            peerB[HIPBLASLT_DEVICE_COMM_MAX_WORLD] = {};
         hipblasLtMatmulDesc_t            plainMm                                = nullptr;
@@ -268,14 +269,15 @@ namespace hipblaslt_bench
     }
 
     // D must equal a plain GEMM of A with the gathered B, and the same C: K block s
-    // of the gathered B is block `rank` of rank s's B.
+    // of the gathered B is block `rank` of rank s's B. With gatherKeep the gather
+    // buffer must hold those blocks too, laid out [s, token, k].
     inline bool a2a_gemm_check(const LauncherEnv& env,
                                const Arguments&   arg,
                                RankResources&     res,
                                int64_t            launchIndex)
     {
         const size_t world = arg.a2a_world, n = arg.N[0], k = arg.K[0], kLocal = k / world;
-        std::vector<hipblasLtBfloat16> gathered(k * n);
+        std::vector<hipblasLtBfloat16> gathered(k * n), kept(k * n);
         for(uint32_t s = 0; s < world; ++s)
         {
             const std::vector<hipblasLtBfloat16> peer = a2a_gemm_b(arg, s, launchIndex);
@@ -283,6 +285,25 @@ namespace hipblaslt_bench
                 std::memcpy(gathered.data() + t * k + s * kLocal,
                             peer.data() + (size_t(env.rank) * n + t) * kLocal,
                             kLocal * sizeof(hipblasLtBfloat16));
+            std::memcpy(kept.data() + s * n * kLocal,
+                        peer.data() + size_t(env.rank) * n * kLocal,
+                        n * kLocal * sizeof(hipblasLtBfloat16));
+        }
+
+        size_t keptMismatches = 0;
+        if(res.gatherKeep)
+        {
+            std::vector<hipblasLtBfloat16> landed(k * n);
+            CHECK_HIP_RC(hipMemcpy(landed.data(),
+                                   res.dGather,
+                                   landed.size() * sizeof(landed[0]),
+                                   hipMemcpyDeviceToHost));
+            for(size_t i = 0; i < landed.size(); ++i)
+                keptMismatches += std::memcmp(&landed[i], &kept[i], sizeof(landed[i])) != 0;
+            if(keptMismatches != 0)
+                hipblaslt_cerr << "error: rank " << env.rank << " launch " << launchIndex << ": "
+                               << keptMismatches << " of " << landed.size()
+                               << " gather buffer elements differ\n";
         }
         CHECK_HIP_RC(hipMemcpy(res.dRefB,
                                gathered.data(),
@@ -329,7 +350,7 @@ namespace hipblaslt_bench
         if(mismatches != 0)
             hipblaslt_cerr << "error: rank " << env.rank << " launch " << launchIndex << ": "
                            << mismatches << " of " << count << " D elements differ\n";
-        return mismatches == 0;
+        return mismatches == 0 && keptMismatches == 0;
     }
 
     inline bool fill_hpl(const LauncherEnv& env, const Arguments& arg, RankResources& res)
@@ -553,6 +574,9 @@ namespace hipblaslt_bench
                                                     arg.a2a_world * sizeof(res.peerB[0])));
             CHECK_LT_RC(hipblasLtFusionSetAttribute(
                 res.fused, HIPBLASLT_FUSION_A2A_GATHER_BUFFER, &res.dGather, sizeof(res.dGather)));
+            const uint32_t keep = res.gatherKeep ? 1u : 0u;
+            CHECK_LT_RC(hipblasLtFusionSetAttribute(
+                res.fused, HIPBLASLT_FUSION_A2A_GATHER_KEEP, &keep, sizeof(keep)));
         }
         else
         {

@@ -42,7 +42,8 @@ namespace TensileLite
             //
             //   +0    cursors   as above
             //   +128  flag      tokenBlocks * (W-1) * S * u32  flag[b][queue]
-            //   ...   tally     (tokenBlocks+1) * u32          block tallies, grid tally
+            //   ...   tally     (tokenBlocks+2) * u32          block tallies, grid tally,
+            //                                                  own-block copy count
             //   ...   counter   batches * u32                  counter[iB]
             //
             // Twinned with FUSED_A2A_A2AGEMM_FLAG_OFFSET in tensilelite/Components/Signature.py
@@ -68,7 +69,7 @@ namespace TensileLite
                 const size_t flagBytes
                     = fusedA2AAlignLine(tokenBlocks * (world - 1)
                                         * solution.sizeMapping.a2aSubRounds * sizeof(uint32_t));
-                const size_t tallyBytes = fusedA2AAlignLine((tokenBlocks + 1) * sizeof(uint32_t));
+                const size_t tallyBytes = fusedA2AAlignLine((tokenBlocks + 2) * sizeof(uint32_t));
                 return kA2AGemmFlagOffset + flagBytes + tallyBytes + batches * sizeof(uint32_t);
             }
 

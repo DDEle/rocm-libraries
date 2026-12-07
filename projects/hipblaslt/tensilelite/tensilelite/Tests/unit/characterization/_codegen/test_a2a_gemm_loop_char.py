@@ -17,7 +17,10 @@ the fixed Srd+2 window alone, and count the work-group out after the loop. The
 enqueuer's lanes stop at the group start, and a2aBatchSpan, run on a grid of
 shapes, leaves the batch, the group's first block and the first gathered segment
 in the A2A registers. The enqueuer's group seed and group loop head, run on a grid
-of batches, visit each queue's peer groups in order.
+of batches, visit each queue's peer groups in order, and the own-block pass's
+visit its one group. The gathered buffer is addressed by source rank on both the
+enqueue and the segment switch, and the grid's last work-group waits for the
+own-block copies before it clears the flags.
 """
 
 import functools
@@ -288,10 +291,19 @@ def test_a2a_gemm_gfx950_emits_assembly(group):
         counts = {p: sum(1 for line in lines if re.fullmatch(p, line)) for p in expected}
         assert counts == expected, f"Kernel {base!r}: A2ASubRounds lines {counts} != {expected}"
         assert "label_SkipTailLoopL:" not in src, f"Kernel {base!r}: tail loop emitted"
-        row = re.search(r"^s_add_u32 (\S+), \1, \S+ +// first block of group g$", src, re.M)
+        rows = set(re.findall(r"^s_add_u32 (\S+), \1, \S+ +// first block of group g$", src, re.M))
         bounds = set(re.findall(r"^v_cmp_le_i32 vcc, (\S+), v\d+ +// inside the group\?$", src, re.M))
-        assert row and bounds == {row.group(1)}, \
-            f"Kernel {base!r}: lanes bounded by {bounds}, not the group start"
+        assert rows and bounds == rows, \
+            f"Kernel {base!r}: lanes bounded by {bounds}, not the group starts {rows}"
+        for what in ("s", "myRank"):
+            assert len(re.findall(rf"^s_mul_i32 \S+, \S+, \S+ +// gathered segment {what} \* nToken$",
+                                  src, re.M)) == 1, f"Kernel {base!r}: no single {what}-indexed COPY destination"
+        for switch in switches:
+            assert re.search(r"^s_mul_i32 \S+, s\[sgprA2AFeatIdx\], \S+ +// shard index \* B row stride$",
+                             switch, re.M), f"Kernel {base!r}: segment switch does not shift B by the source rank"
+        assert src.count("label_a2a_own_copy_spin:") == 1 and \
+            src.index("label_a2a_own_copy_spin:") < src.index("// flag = 0 (system scope)"), \
+            f"Kernel {base!r}: the own-block copy wait does not precede the flag clear"
         assert src.count("label_a2a_drain_send_end:") == 1 and \
             re.search(r"^label_a2a_drain_send_end:\n^s_endpgm\b", src, re.M), \
             f"Kernel {base!r}: drain-send wait does not end the kernel"
@@ -325,35 +337,42 @@ def test_a2a_gemm_gfx950_batch_span():
 
 def test_a2a_gemm_gfx950_group_walk():
     for cap, base, src in _peer_group_kernels():
-        [seed] = re.finditer(r"// wrap s once at W *\n(.*?// NG -> lane 1 *)$", src, re.M | re.S)
-        [walk] = re.finditer(r"^[^\n]*// blocks left on this queue *$.*?// first block of this group *$",
-                             src, re.M | re.S)
-        pre, _, head = walk.group(0).partition("\nlabel_a2a_group_loop")
-        head = head.partition("\n")[2]
-        vGK = int(re.search(r"^v_mov_b32 v(\d+), \S+ +// GK -> packet state$", seed.group(1), re.M).group(1))
-        for lo, hi in re.findall(r"^v_\w+ v\[?(\d+)(?::(\d+)\])?,", src[seed.end():walk.start()], re.M):
-            assert not int(lo) <= vGK <= int(hi or lo), f"Kernel {base!r}: v{vGK} written before the group loop"
-        qReg = re.search(r"^s_add_u32 \S+, (s\d+), 1 +// i \+ 1$", pre, re.M).group(1)
-        loReg = re.search(r"^s_add_u32 (\S+), \1, (s\d+) +// first block of group g$", pre, re.M).group(2)
-        rowReg, nBlkReg = re.search(r"^s_sub_u32 (\S+), \1, (\S+) +// first block of this group$",
-                                    head, re.M).groups()
-        seedText = re.sub(r"^.*// (?:peer group|cursor pair) offset = .*\n", "", seed.group(1), flags=re.M)
-        setup, head = _insts(seedText) + _insts(pre), _insts(head)
-        bLo = 1000
-        for W in range(2, 9):
-            for n in range(1, 71):
-                sizes = _group_sizes(n, W, cap)
-                starts = [sum(sizes[:g]) for g in range(len(sizes))]
-                for i in range(W - 1):
-                    regs = _run(setup, {"s[sgprA2AW]": W, "s[sgprA2ABlockCount]": n, qReg: i, loReg: bLo})
-                    got, left = [], n
-                    while left > 0 and len(got) <= len(sizes):
-                        regs = _run(head, regs)
-                        got.append((regs[rowReg] - bLo, regs[nBlkReg]))
-                        left -= regs[nBlkReg]
-                    order = [g for g in itertools.chain(range(i, -1, -1), range(W - 2, i, -1)) if g < len(sizes)]
-                    assert got == [(starts[g], sizes[g]) for g in order], \
-                        f"Kernel {base!r}: W={W} n={n} queue {i} places (first, count) {got}"
+        seeds = list(re.finditer(r"// wrap s once at W *\n(.*?// NG -> lane 1 *)$", src, re.M | re.S))
+        walks = list(re.finditer(r"^[^\n]*// blocks left on this queue *$.*?// first block of this group *$",
+                                 src, re.M | re.S))
+        assert len(seeds) == len(walks) == 2, f"Kernel {base!r}: {len(seeds)} seeds, {len(walks)} walks"
+        # The peer pass, then the own-block pass as a single group.
+        for passCap, seed, walk in zip((cap, 1), seeds, walks):
+            _check_group_walk(passCap, base, src, seed, walk)
+
+
+def _check_group_walk(cap, base, src, seed, walk):
+    pre, _, head = walk.group(0).partition("\nlabel_a2a_group_loop")
+    head = head.partition("\n")[2]
+    vGK = int(re.search(r"^v_mov_b32 v(\d+), \S+ +// GK -> packet state$", seed.group(1), re.M).group(1))
+    for lo, hi in re.findall(r"^v_\w+ v\[?(\d+)(?::(\d+)\])?,", src[seed.end():walk.start()], re.M):
+        assert not int(lo) <= vGK <= int(hi or lo), f"Kernel {base!r}: v{vGK} written before the group loop"
+    qReg = re.search(r"^s_add_u32 \S+, (s\d+), 1 +// i \+ 1$", pre, re.M).group(1)
+    loReg = re.search(r"^s_add_u32 (\S+), \1, (s\d+) +// first block of group g$", pre, re.M).group(2)
+    rowReg, nBlkReg = re.search(r"^s_sub_u32 (\S+), \1, (\S+) +// first block of this group$",
+                                head, re.M).groups()
+    seedText = re.sub(r"^.*// (?:peer group|cursor pair) offset = .*\n", "", seed.group(1), flags=re.M)
+    setup, head = _insts(seedText) + _insts(pre), _insts(head)
+    bLo = 1000
+    for W in range(2, 9):
+        for n in range(1, 71):
+            sizes = _group_sizes(n, W, cap)
+            starts = [sum(sizes[:g]) for g in range(len(sizes))]
+            for i in range(W - 1):
+                regs = _run(setup, {"s[sgprA2AW]": W, "s[sgprA2ABlockCount]": n, qReg: i, loReg: bLo})
+                got, left = [], n
+                while left > 0 and len(got) <= len(sizes):
+                    regs = _run(head, regs)
+                    got.append((regs[rowReg] - bLo, regs[nBlkReg]))
+                    left -= regs[nBlkReg]
+                order = [g for g in itertools.chain(range(i, -1, -1), range(W - 2, i, -1)) if g < len(sizes)]
+                assert got == [(starts[g], sizes[g]) for g in order], \
+                    f"Kernel {base!r}: W={W} n={n} queue {i} places (first, count) {got}"
 
 
 @pytest.mark.parametrize("group", _GROUPS)

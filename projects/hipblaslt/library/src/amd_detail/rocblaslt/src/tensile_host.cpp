@@ -3164,7 +3164,9 @@ namespace
                                                                       fusedInfo.commChannel,
                                                                       fusedInfo.a2aSdmaQueues);
             inputs.fusedA2AMyRank  = prob.fused_a2a_rank;
-            inputs.fusedA2ADrain   = rocblaslt::fusedA2ADrainFor(fusedInfo.a2aCompletionMode);
+            inputs.fusedA2ADrain
+                = rocblaslt::fusedA2ADrainFor(fusedInfo.a2aCompletionMode)
+                  | (fusedInfo.a2aGatherKeep ? TensileLite::FUSED_A2A_GATHER_KEEP : 0u);
         }
 #endif
 

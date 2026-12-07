@@ -84,14 +84,15 @@ FUSED_A2A_COUNTER3_OFFSET = _fusedA2AAlignLine(
 FUSED_A2A_COUNTER1_OFFSET = _fusedA2AAlignLine(FUSED_A2A_COUNTER3_OFFSET + 4)
 FUSED_A2A_OUTBOUND_OFFSET = _fusedA2AAlignLine(FUSED_A2A_MAX_RANKS * 4)
 # FusedA2A=A2AGemm layout of the same block: the cursor region is shared, then the
-# flag block, then numTokenBlocks block tallies and one grid tally, then the election
-# counters, each on the next line past the previous region.
+# flag block, then numTokenBlocks block tallies, one grid tally and one own-block copy
+# count, then the election counters, each on the next line past the previous region.
 FUSED_A2A_A2AGEMM_FLAG_OFFSET = FUSED_A2A_CURSOR_BYTES
 # FusedA2A=A2AGemm layout of a peer's flagPtr block: done[src] is set once rank src
 # has finished reading this rank's B.
 FUSED_A2A_A2AGEMM_DONE_OFFSET = 0
 FUSED_A2A_DRAIN_RECV = 1
 FUSED_A2A_DRAIN_SEND = 2
+FUSED_A2A_GATHER_KEEP = 4
 
 # (argName, byteSize) in addArg() order. Both the offset map and the segment
 # size derive from this one list, so an arg added to the segment cannot reach
@@ -99,7 +100,7 @@ FUSED_A2A_DRAIN_SEND = 2
 #   peer_<j>_<f>     peer j's pointers, incl. self; field order and group stride
 #                    come from SdmaRingEmitter
 #   counter_ptr      this device's counter base
-#   FusedDrain       runtime drain flag (NOT a compile-time gate)
+#   FusedDrain       runtime drain and gather-keep bits (NOT a compile-time gate)
 #   FusedAM          A2A feature-row count (first AM rows PUSH, rest local)
 #   FusedNumCu       this device's CU count
 #

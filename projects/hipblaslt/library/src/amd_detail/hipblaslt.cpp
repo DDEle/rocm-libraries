@@ -369,6 +369,7 @@ struct hipblasLtExperimentalFusionDescriptor
     // HIPBLASLT_EXPERIMENTAL_FUSEABLE_PROLOGUE_A2A_PREFIX parameters.
     std::vector<void*> a2a_peer_b_ptrs;
     void*              a2a_gather_buffer = nullptr;
+    bool               a2a_gather_keep   = false;
 };
 
 namespace
@@ -598,6 +599,12 @@ namespace
             return HIPBLAS_STATUS_INVALID_VALUE;
         }
 
+        if(desc->a2a_gather_keep && world < 2)
+        {
+            log_error(__func__, "all-to-all gather keep needs a world of at least 2");
+            return HIPBLAS_STATUS_INVALID_VALUE;
+        }
+
         if(!desc->a2a_queues.empty())
         {
             if(desc->a2a_queues.size() != world)
@@ -707,6 +714,7 @@ bool rocblaslt_resolve_fusion(const hipblasLtExperimentalFusionDescriptor* epilo
     out.a2aPeerBPtrs      = desc->a2a_peer_b_ptrs.empty() ? nullptr : desc->a2a_peer_b_ptrs.data();
     out.a2aPeerBCount     = desc->a2a_peer_b_ptrs.size();
     out.a2aGatherBuffer   = desc->a2a_gather_buffer;
+    out.a2aGatherKeep     = desc->a2a_gather_keep;
     out.a2aExtent         = desc->a2a_extent;
     out.a2aCompletionMode = desc->a2a_completion;
     out.commChannel       = desc->comm_channel;
@@ -1328,6 +1336,19 @@ try
             break;
         }
         desc->a2a_gather_buffer = buffer;
+        break;
+    }
+    case HIPBLASLT_EXPERIMENTAL_FUSION_A2A_STAGING_KEEP:
+    {
+        if(sizeInBytes < sizeof(uint32_t))
+        {
+            log_error(__func__, "invalid all-to-all gather keep buf size", sizeInBytes);
+            status = HIPBLAS_STATUS_INVALID_VALUE;
+            break;
+        }
+        uint32_t keep = 0;
+        memcpy(&keep, buf, sizeof(keep));
+        desc->a2a_gather_keep = keep != 0;
         break;
     }
     default:

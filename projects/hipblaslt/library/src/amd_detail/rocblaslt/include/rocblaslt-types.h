@@ -812,6 +812,7 @@ struct RocblasltFusionInfo
     void* const*                             a2aPeerBPtrs    = nullptr;
     size_t                                   a2aPeerBCount   = 0;
     void*                                    a2aGatherBuffer = nullptr;
+    bool                                     a2aGatherKeep   = false;
     int64_t                                  a2aExtent       = 0;
     hipblasLtExperimentalA2ACompletionMode_t a2aCompletionMode
         = HIPBLASLT_EXPERIMENTAL_A2A_COMPLETION_IN_KERNEL_FULL;

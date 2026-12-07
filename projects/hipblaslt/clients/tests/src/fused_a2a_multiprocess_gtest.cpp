@@ -147,6 +147,7 @@ namespace hipblaslt_bench
         RankResources res;
         res.rendezvous = &rendezvous;
         res.collective = collective;
+        res.gatherKeep = std::getenv("A2A_GATHER_KEEP") != nullptr;
         if(!setup_rank(env, arg, res))
             return kRankChildFailed;
 
@@ -370,13 +371,14 @@ class FusedA2AMultiProcess_multi_gpu
 {
 };
 
+class FusedA2AStagingKeep_multi_gpu : public ::testing::TestWithParam<uint32_t>
+{
+};
+
 // Four launches over two channels walk 0, 1, 0, 1, so each channel is reused
 // once while every rank is a peer of the other.
-TEST_P(FusedA2AMultiProcess_multi_gpu, ReusedChannelsStayCorrect)
+void expect_ranks_pass(uint32_t world, std::vector<std::pair<std::string, std::string>> extraEnv)
 {
-    const Collective collective = std::get<0>(GetParam());
-    const uint32_t   world      = std::get<1>(GetParam());
-
     int deviceCount = 0;
     if(hipGetDeviceCount(&deviceCount) != hipSuccess || deviceCount < int(world))
         GTEST_SKIP() << "needs " << world << " devices, found " << deviceCount;
@@ -384,9 +386,7 @@ TEST_P(FusedA2AMultiProcess_multi_gpu, ReusedChannelsStayCorrect)
     uint16_t port = 0;
     ASSERT_TRUE(hipblaslt_bench::free_port(port)) << "could not reserve a loopback port";
 
-    const std::vector<std::pair<std::string, std::string>> extraEnv
-        = {{"A2A_LAUNCHES", std::to_string(kLaunches)},
-           {"A2A_COLLECTIVE", collective_name(collective)}};
+    extraEnv.emplace_back("A2A_LAUNCHES", std::to_string(kLaunches));
 
     std::vector<pid_t> pids(world, -1);
     for(uint32_t rank = 0; rank < world; ++rank)
@@ -416,6 +416,19 @@ TEST_P(FusedA2AMultiProcess_multi_gpu, ReusedChannelsStayCorrect)
         EXPECT_EQ(codes[rank], hipblaslt_bench::kRankChildPassed) << "rank " << rank;
 }
 
+TEST_P(FusedA2AMultiProcess_multi_gpu, ReusedChannelsStayCorrect)
+{
+    expect_ranks_pass(std::get<1>(GetParam()),
+                      {{"A2A_COLLECTIVE", collective_name(std::get<0>(GetParam()))}});
+}
+
+TEST_P(FusedA2AStagingKeep_multi_gpu, StagingBufferHoldsEveryRankInRankOrder)
+{
+    expect_ranks_pass(
+        GetParam(),
+        {{"A2A_COLLECTIVE", collective_name(Collective::A2AGemm)}, {"A2A_GATHER_KEEP", "1"}});
+}
+
 INSTANTIATE_TEST_SUITE_P(
     World,
     FusedA2AMultiProcess_multi_gpu,
@@ -427,3 +440,10 @@ INSTANTIATE_TEST_SUITE_P(
                                                           : "Unknown";
         return std::string(tag) + "_" + std::to_string(std::get<1>(info.param)) + "gpu";
     });
+
+INSTANTIATE_TEST_SUITE_P(World,
+                         FusedA2AStagingKeep_multi_gpu,
+                         ::testing::ValuesIn(kFusedWorlds),
+                         [](const ::testing::TestParamInfo<uint32_t>& info) {
+                             return std::to_string(info.param) + "gpu";
+                         });

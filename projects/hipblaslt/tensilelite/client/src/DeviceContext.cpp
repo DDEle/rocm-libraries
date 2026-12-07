@@ -13,6 +13,7 @@
 #include "SdmaQueue.hpp"
 #endif
 
+#include <bitset>
 #include <stdexcept>
 
 namespace TensileLite
@@ -136,8 +137,14 @@ namespace TensileLite
                         directMask = fusedA2ADirectMask(pciBusIdOfDevice(deviceId), peerIds);
                     }
 
-                    const uint32_t node = sdmaNodeIdForDevice(deviceId);
-                    const auto     plan = sdmaQueuePlan(sdmaPeers, deviceId, directMask);
+                    const uint32_t node       = sdmaNodeIdForDevice(deviceId);
+                    uint32_t       engineMask = 0;
+                    for(int peer : sdmaPeers)
+                        if(peer != deviceId)
+                            engineMask
+                                |= sdmaRecommendedEngineMask(node, sdmaNodeIdForDevice(peer));
+                    const auto plan = sdmaQueuePlan(
+                        sdmaPeers, deviceId, directMask, std::bitset<32>(engineMask).count());
                     sdmaQueues.resize(sdmaPeers.size());
                     for(SdmaQueuePlan const& q : plan)
                     {
@@ -254,7 +261,10 @@ namespace TensileLite
                                                          " was requested."));
                 auto const& peer
                     = dynamic_cast<ContractionInputs const&>(*devices[j]->inputArr[slot]);
-                auto const&             queue = devices[rank]->sdmaQueues[j];
+                auto const& queue
+                    = mode == FusedA2A::GemmA2A && ((devices[rank]->directMask >> j) & 1u)
+                          ? nullptr
+                          : devices[rank]->sdmaQueues[j];
                 const HsaQueueResource* q     = queue ? &queue->queueResource() : nullptr;
                 scratch.fusedA2APeers[j]
                     = {(char*)devices[j]->commFlags + channel * FUSED_A2A_FLAG_BLOCK_BYTES,
@@ -264,6 +274,15 @@ namespace TensileLite
                        q ? (void*)q->Queue_read_ptr_aql : nullptr,
                        q ? (void*)q->Queue_write_ptr_aql : nullptr,
                        q ? (void*)q->Queue_DoorBell_aql : nullptr};
+            }
+            if(mode == FusedA2A::A2AGemm && world > 1)
+            {
+                bool remote = false;
+                for(size_t j = 0; j < world; j++)
+                    remote = remote || (j != rank && devices[rank]->sdmaQueues[j]);
+                if(!remote)
+                    throw std::runtime_error(
+                        concatenate("[fused-a2a] device ", rank, " has no SDMA queue to a peer."));
             }
 #endif
             scratch.fusedA2ACounter = scratch.Synchronizer;

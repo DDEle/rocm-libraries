@@ -1055,8 +1055,7 @@ int main(int argc, const char* argv[])
     {
         ScopedTimer timer("hip_initialization");
         hardware     = GetHardware(args);
-        const bool fusedA2ADirect = fusedMode == FusedA2A::GemmA2A
-                                    && hardware->archName().find("gfx1250") != std::string::npos;
+        const bool fusedA2ADirect = hardware->archName().find("gfx1250") != std::string::npos;
         size_t world = 1;
         for(int i : problemIdxs)
             world = std::max<size_t>(world, problems[i]->world());

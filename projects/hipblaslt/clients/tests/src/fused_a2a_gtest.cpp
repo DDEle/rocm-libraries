@@ -462,6 +462,26 @@ namespace
         EXPECT_FALSE(rocblaslt::emptySdmaQueueOutside(nullptr, 3, nullptr));
     }
 
+    TEST(FusedA2AEmptyQueues_pre_checkin, APrologueNeedsOneCompleteRemoteQueue)
+    {
+        const hipblasLtSdmaQueue_t none{};
+        hipblasLtSdmaQueue_t       partial = none;
+        partial.queueBuf                   = reinterpret_cast<void*>(0x40000);
+        const hipblasLtSdmaQueue_t someEmpty[4]
+            = {none, fakeQueue(0x10000), none, fakeQueue(0x20000)};
+        const hipblasLtSdmaQueue_t allEmpty[4] = {fakeQueue(0x10000), none, none, none};
+        const hipblasLtSdmaQueue_t oneHalf[4]  = {none, fakeQueue(0x10000), partial, none};
+        const hipblasLtSdmaQueue_t complete[4]
+            = {none, fakeQueue(0x10000), fakeQueue(0x20000), fakeQueue(0x30000)};
+        EXPECT_TRUE(rocblaslt::prologueSdmaQueuesValid(someEmpty, 4, 0, true));
+        EXPECT_FALSE(rocblaslt::prologueSdmaQueuesValid(allEmpty, 4, 0, true));
+        EXPECT_FALSE(rocblaslt::prologueSdmaQueuesValid(oneHalf, 4, 0, true));
+        EXPECT_TRUE(rocblaslt::prologueSdmaQueuesValid(&none, 1, 0, true));
+        EXPECT_FALSE(rocblaslt::prologueSdmaQueuesValid(someEmpty, 4, 0, false));
+        EXPECT_TRUE(rocblaslt::prologueSdmaQueuesValid(complete, 4, 0, false));
+        EXPECT_TRUE(rocblaslt::prologueSdmaQueuesValid(&none, 1, 0, false));
+    }
+
     TEST(FusedA2AEmptyQueues_pre_checkin, DirectRanksAreSelfAndSameCard)
     {
         const hipblasLtPeerRelation_t relation[4] = {HIPBLASLT_PEER_SAME_CARD,

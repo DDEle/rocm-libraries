@@ -84,7 +84,7 @@ TEST(FusedA2ATopology, MaskEngineKeepsEngineZero)
 
 TEST(FusedA2ATopology, PlanWithoutDirectIsRankOrder)
 {
-    const auto plan = sdmaQueuePlan(iota(8), 3, 0);
+    const auto plan = sdmaQueuePlan(iota(8), 3, 0, 6);
     ASSERT_EQ(plan.size(), 8u);
     const size_t remote[8] = {0, 1, 2, 0, 3, 4, 5, 6};
     for(size_t i = 0; i < plan.size(); i++)
@@ -95,14 +95,14 @@ TEST(FusedA2ATopology, PlanWithoutDirectIsRankOrder)
     }
 }
 
-TEST(FusedA2ATopology, PlanSkipsDirectPeers)
+TEST(FusedA2ATopology, PlanSkipsDirectPeersPastTheEngines)
 {
     const auto peers = dpxCards(8);
     for(int self = 0; self < 8; self++)
     {
         const uint32_t mask = fusedA2ADirectMask(peers[self], peers);
         EXPECT_EQ(mask, 0x3u << (self & ~1)) << self;
-        const auto plan = sdmaQueuePlan(iota(8), self, mask);
+        const auto plan = sdmaQueuePlan(iota(8), self, mask, 6);
         ASSERT_EQ(plan.size(), 6u) << self;
 
         size_t i = 0;
@@ -117,9 +117,22 @@ TEST(FusedA2ATopology, PlanSkipsDirectPeers)
     }
 }
 
-TEST(FusedA2ATopology, PlanOfOneCardIsEmpty)
+TEST(FusedA2ATopology, PlanKeepsDirectPeersWithinTheEngines)
 {
-    const auto peers = dpxCards(2);
-    for(int self = 0; self < 2; self++)
-        EXPECT_TRUE(sdmaQueuePlan(iota(2), self, fusedA2ADirectMask(peers[self], peers)).empty());
+    for(size_t world : {2, 4, 8})
+    {
+        const auto peers = dpxCards(world);
+        for(int self = 0; self < (int)world; self++)
+        {
+            const auto plan = sdmaQueuePlan(
+                iota((int)world), self, fusedA2ADirectMask(peers[self], peers), world == 8 ? 7 : 6);
+            ASSERT_EQ(plan.size(), world - 1) << world << " " << self;
+            for(size_t i = 0; i < plan.size(); i++)
+            {
+                EXPECT_EQ(plan[i].peer, i + (i >= (size_t)self)) << world << " " << self;
+                EXPECT_TRUE(plan[i].spread);
+                EXPECT_EQ(plan[i].k, i);
+            }
+        }
+    }
 }

@@ -67,17 +67,21 @@ namespace TensileLite
         };
 
         // The queues to create over the ranks of `peers`, in creation order. directMask 0: every
-        // rank, unspread, k counting the earlier ranks that are not `self`; otherwise the ranks
-        // outside directMask, spread, k counting them. Both in rank order.
-        inline std::vector<SdmaQueuePlan>
-            sdmaQueuePlan(std::vector<int> const& peers, int self, uint32_t directMask)
+        // rank, unspread, k counting the earlier ranks that are not `self`; otherwise every rank
+        // but `self`, or only the ranks outside directMask when those are more than `engines`,
+        // spread, k counting them. Both in rank order.
+        inline std::vector<SdmaQueuePlan> sdmaQueuePlan(std::vector<int> const& peers,
+                                                        int                     self,
+                                                        uint32_t                directMask,
+                                                        size_t                  engines = 0)
         {
             std::vector<SdmaQueuePlan> plan;
-            size_t                     k = 0;
+            const bool                 allRemote = peers.size() <= engines + 1;
+            size_t                     k         = 0;
             for(size_t j = 0; j < peers.size(); j++)
                 if(directMask == 0)
                     plan.push_back({j, false, peers[j] == self ? 0 : k++});
-                else if(((directMask >> j) & 1u) == 0)
+                else if(peers[j] != self && (allRemote || ((directMask >> j) & 1u) == 0))
                     plan.push_back({j, true, k++});
             return plan;
         }

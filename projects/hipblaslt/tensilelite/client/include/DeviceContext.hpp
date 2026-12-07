@@ -46,8 +46,8 @@ namespace TensileLite
 
         struct DeviceContext
         {
-            // sdmaPeers: device ids to enable P2P to and open one SDMA queue each for outside
-            // directMask, indexed by rank; the entry equal to deviceId is a loopback queue.
+            // sdmaPeers: device ids to enable P2P to and open the SDMA queues of sdmaQueuePlan
+            // for, indexed by rank.
             // sdmaRotate: the `rotate` of sdmaQueueEngine.
             // fusedA2ADirect: directMask = fusedA2ADirectMask.
             DeviceContext(int                     deviceId,
@@ -70,7 +70,7 @@ namespace TensileLite
             size_t                                      commFlagsBytes;
             void*                                       commFlags = nullptr;
             std::vector<std::shared_ptr<SdmaQueue>>     sdmaQueues;
-            // Bit j: sdmaPeers[j] is direct (fusedA2ADirectMask); its sdmaQueues entry is null.
+            // Bit j: sdmaPeers[j] is direct (fusedA2ADirectMask); GemmA2A leaves its queue unused.
             uint32_t directMask = 0;
 
         private:

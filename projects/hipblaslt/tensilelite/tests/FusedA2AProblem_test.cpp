@@ -1066,6 +1066,140 @@ TEST(AGGemmShape, SetA2ABufGathersBsSegmentsInBsType)
     }
 }
 
+namespace
+{
+    constexpr size_t agK = 2048;
+    constexpr size_t agN = 12;
+
+    ContractionProblemGemm agOwnBProblem(uint32_t world)
+    {
+        auto p = agProblem(64, agN, world);
+        p.setAGGemmOwnB();
+        p.setA2ABuf();
+        return p;
+    }
+
+    std::vector<std::vector<uint16_t>> agShardData(ContractionProblemGemm const& p, size_t world)
+    {
+        std::vector<std::vector<uint16_t>> shards(
+            world, std::vector<uint16_t>(p.b().totalAllocatedElements()));
+        for(size_t r = 0; r < world; r++)
+            for(size_t i = 0; i < shards[r].size(); i++)
+                shards[r][i] = uint16_t(r * 4099 + i * 7);
+        return shards;
+    }
+
+    std::vector<void const*> pointersTo(std::vector<std::vector<uint16_t>> const& shards)
+    {
+        std::vector<void const*> ptrs;
+        for(auto const& shard : shards)
+            ptrs.push_back(shard.data());
+        return ptrs;
+    }
+}
+
+TEST(AGGemmReference, FullBConcatenatesTheRanksShardsAlongN)
+{
+    for(uint32_t world : {2u, 4u})
+    {
+        SCOPED_TRACE(world);
+        auto const         p        = agOwnBProblem(world);
+        auto const         shards   = agShardData(p, world);
+        size_t const       segBytes = agK * (agN / world) * sizeof(uint16_t);
+        std::vector<uint8_t> full;
+        Client::agGemmFullB(p, pointersTo(shards), full);
+        ASSERT_EQ(full.size(), agK * agN * sizeof(uint16_t));
+        for(size_t s = 0; s < world; s++)
+            EXPECT_EQ(std::memcmp(full.data() + s * segBytes, shards[s].data(), segBytes), 0) << s;
+
+        std::vector<std::vector<uint8_t>> recvs;
+        Client::agGemmReferences(p, pointersTo(shards), recvs);
+        ASSERT_EQ(recvs.size(), world);
+        std::vector<uint8_t> zeros(segBytes);
+        for(size_t d = 0; d < world; d++)
+        {
+            ASSERT_EQ(recvs[d].size(), world * segBytes) << d;
+            for(size_t s = 0; s < world; s++)
+                EXPECT_EQ(std::memcmp(recvs[d].data() + s * segBytes,
+                                      s == d ? static_cast<void const*>(zeros.data())
+                                             : static_cast<void const*>(shards[s].data()),
+                                      segBytes),
+                          0)
+                    << d << " " << s;
+        }
+    }
+}
+
+TEST(AGGemmReference, RejectsNonBf16NonPackedAndIdenticalShards)
+{
+    constexpr uint32_t world = 2;
+    size_t const       segN  = agN / world;
+    auto const         good  = agOwnBProblem(world);
+    auto const         data  = agShardData(good, world);
+    std::vector<uint8_t> full;
+    std::vector<std::vector<uint8_t>> recvs;
+    EXPECT_NO_THROW(Client::agGemmFullB(good, pointersTo(data), full));
+
+    auto notBf16 = good;
+    notBf16.resetTensor(ContractionProblemGemm::TENSOR::B,
+                        rocisa::DataType::Half,
+                        {agK, segN, 1},
+                        {1, agK, agK * segN});
+    EXPECT_THROW(Client::agGemmFullB(notBf16, pointersTo(data), full), std::runtime_error);
+    EXPECT_THROW(Client::agGemmReferences(notBf16, pointersTo(data), recvs), std::runtime_error);
+
+    auto padded = good;
+    padded.resetTensor(ContractionProblemGemm::TENSOR::B,
+                       rocisa::DataType::BFloat16,
+                       {agK, segN, 1},
+                       {1, agK + 8, (agK + 8) * segN});
+    EXPECT_THROW(Client::agGemmFullB(padded, pointersTo(data), full), std::runtime_error);
+    EXPECT_THROW(Client::agGemmReferences(padded, pointersTo(data), recvs), std::runtime_error);
+
+    EXPECT_NO_THROW(Client::agGemmRequireDistinctShards(good, pointersTo(data)));
+    std::vector<std::vector<uint16_t>> same{data[0], data[0]};
+    EXPECT_THROW(Client::agGemmRequireDistinctShards(good, pointersTo(same)), std::runtime_error);
+    std::vector<std::vector<uint16_t>> lateDiff{data[0], data[0]};
+    lateDiff[1].back() ^= 1;
+    EXPECT_NO_THROW(Client::agGemmRequireDistinctShards(good, pointersTo(lateDiff)));
+
+    std::vector<std::vector<uint16_t>> one{data[0]};
+    EXPECT_THROW(Client::agGemmFullB(good, pointersTo(one), full), std::runtime_error);
+}
+
+TEST(AGGemmReference, ReferenceProblemHoldsFullB)
+{
+    auto const plain = fusedProblem(64, agN, 64, 1, agN);
+    for(uint32_t world : {2u, 4u})
+    {
+        SCOPED_TRACE(world);
+        auto const p = agOwnBProblem(world);
+        EXPECT_EQ(p.b().totalAllocatedElements(), agK * agN / world);
+
+        auto const ref = Client::agGemmReferenceProblem(p);
+        EXPECT_EQ(ref.world(), 1u);
+        EXPECT_EQ(ref.b().sizes(), plain.b().sizes());
+        EXPECT_EQ(ref.b().totalAllocatedElements(), agK * agN);
+    }
+}
+
+TEST(AGGemmReference, OneRankReferenceIsItsOwnBAndAnEmptyGatherBuffer)
+{
+    auto const p      = agOwnBProblem(1);
+    auto const shards = agShardData(p, 1);
+    size_t const bytes = agK * agN * sizeof(uint16_t);
+
+    std::vector<uint8_t> full;
+    Client::agGemmFullB(p, pointersTo(shards), full);
+    ASSERT_EQ(full.size(), bytes);
+    EXPECT_EQ(std::memcmp(full.data(), shards[0].data(), bytes), 0);
+
+    std::vector<std::vector<uint8_t>> recvs;
+    Client::agGemmReferences(p, pointersTo(shards), recvs);
+    ASSERT_EQ(recvs.size(), 1u);
+    EXPECT_EQ(recvs[0], std::vector<uint8_t>(bytes));
+}
+
 TEST(GemmRSReference, SumsEveryRankOverItsOwnTokensAndRoundsOnce)
 {
     // M = 2, N = 3, W = 3: rank d owns token column d.
@@ -1155,12 +1289,13 @@ TEST(GemmRSReference, DIsComparedToTheReducedDOnlyWhenTheKernelWaits)
     EXPECT_TRUE(Client::comparesReducedD(FusedA2A::GemmRS, 2));
 }
 
-TEST(GemmRSReference, ReceiveBufferIsValidatedForThePushModes)
+TEST(GemmRSReference, ReceiveBufferIsValidatedExceptForA2AGemm)
 {
     EXPECT_FALSE(Client::validatesRecvBuffer(FusedA2A::Disabled));
     EXPECT_FALSE(Client::validatesRecvBuffer(FusedA2A::A2AGemm));
     EXPECT_TRUE(Client::validatesRecvBuffer(FusedA2A::GemmA2A));
     EXPECT_TRUE(Client::validatesRecvBuffer(FusedA2A::GemmRS));
+    EXPECT_TRUE(Client::validatesRecvBuffer(FusedA2A::AGGemm));
 }
 
 TEST(GemmRSCommBuffers, PeersPointAtTheirReceiveBuffer)

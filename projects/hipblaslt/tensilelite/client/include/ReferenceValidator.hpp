@@ -39,6 +39,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iosfwd>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -57,6 +58,27 @@ namespace TensileLite
                               std::vector<void const*> const&    golden,
                               std::vector<std::vector<uint8_t>>& recvs,
                               std::vector<std::vector<uint8_t>>& reduced);
+
+        // AGGemm references from shards[r], rank r's host B (its N/W tokens). full is B with
+        // the shards concatenated along N in rank order. Throws unless B is BF16, batch 1 and
+        // packed along K and there is one shard per rank.
+        void agGemmFullB(ContractionProblemGemm const&   problem,
+                         std::vector<void const*> const& shards,
+                         std::vector<uint8_t>&           full);
+
+        // Throws if two ranks' shards are byte-identical, as a mix-up between them would then
+        // go unnoticed.
+        void agGemmRequireDistinctShards(ContractionProblemGemm const&   problem,
+                                         std::vector<void const*> const& shards);
+
+        // The problem the references solve: a copy of `problem` with world 1 and the full B.
+        ContractionProblemGemm agGemmReferenceProblem(ContractionProblemGemm const& problem);
+
+        // For every rank d, recvs[d] is d's gather buffer (A2A_BUF): segment s holds shards[s]
+        // and segment d is zero.
+        void agGemmReferences(ContractionProblemGemm const&      problem,
+                              std::vector<void const*> const&    shards,
+                              std::vector<std::vector<uint8_t>>& recvs);
 
         struct GemmRSOwnRounding
         {
@@ -217,6 +239,13 @@ namespace TensileLite
             // operand) at the owner's host data, the data the kernels read.
             void redirectSharedInputs();
 
+            // AGGemm: points every rank's reference B at the concatenation of all ranks' B and
+            // solves against a world 1 copy of the problem.
+            void buildAGGemmReferences(ContractionProblemGemm const& problem);
+
+            // The problem whose reference device `card` is compared against.
+            ContractionProblem* referenceProblem(size_t card) const;
+
             bool shouldSkipNullTensor(const std::string& tensorName,
                                       bool hasNullPointer,
                                       bool hasZeroElements) const;
@@ -225,6 +254,9 @@ namespace TensileLite
             std::vector<std::vector<uint8_t>>           m_referenceRecvs;
             std::vector<std::vector<uint8_t>>           m_gemmRSReduced;
             std::vector<std::vector<uint8_t>>           m_a2aGemmB;
+            std::vector<void const*>                    m_agShards;
+            std::vector<uint8_t>                        m_agFullB;
+            mutable std::optional<ContractionProblemGemm> m_agRefProblem;
 
             // Per device: DataInitialization::inputEpoch() the reference result was last computed with.
             // The reference is recomputed only when the epoch has moved.

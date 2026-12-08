@@ -180,6 +180,27 @@ TEST(FusedA2AProblem, SolveRejectsAGGemmWithMoreThanOneRank)
     }
 }
 
+TEST(FusedA2AProblem, SolveRejectsAGGemmPointerArrayBatch)
+{
+    auto problem = fusedProblem(3072, 512, 3072, 1, 2048);
+    problem.setFusedA2A(FusedA2A::AGGemm);
+    problem.setBatchMode(ContractionProblemGemm::BATCHMODE::POINTER_ARRAY);
+    ContractionSolution solution;
+    ContractionInputs   inputs;
+    AMDGPU              gpu;
+
+    solution.problemType.fusedA2A = FusedA2A::AGGemm;
+    try
+    {
+        solution.solve(problem, inputs, gpu);
+        FAIL() << "solve did not throw";
+    }
+    catch(std::runtime_error const& e)
+    {
+        EXPECT_NE(std::string(e.what()).find("pointer-array"), std::string::npos) << e.what();
+    }
+}
+
 namespace
 {
     template <typename T>

@@ -33,10 +33,30 @@ def test_ag_gemm_rejects_non_gfx1250(_gp_gfx942, request, assembler, capsys, arc
     assert "FusedA2A=AGGemm requires a gfx1250 ISA" in out
 
 
-def test_ag_gemm_requires_tdm_inst(_gp_gfx942, request, assembler, capsys):
-    sol, out = _derive_ag(request, assembler, capsys, TDMInst=0)
+@pytest.mark.parametrize("name, value, msg", [
+    ("TDMInst", 0, "TDMInst=3"),
+    ("TDMInst", 1, "TDMInst=3"),
+    ("TDMInst", 2, "TDMInst=3"),
+    ("WavefrontSize", 64, "WavefrontSize=32"),
+])
+def test_ag_gemm_rejects_b_not_moved_by_descriptor(_gp_gfx942, request, assembler, capsys,
+                                                   name, value, msg):
+    sol, out = _derive_ag(request, assembler, capsys, **{name: value})
     assert sol.get("Valid") is False
-    assert "FusedA2A=AGGemm requires TDMInst" in out
+    assert "FusedA2A=AGGemm requires " + msg in out
+
+
+@pytest.mark.parametrize("problemType, msg", [
+    ({"TransposeB": True}, "TransposeB=0"),
+    ({"SwizzleTensorB": True}, "SwizzleTensorB=0"),
+    ({"Gradient": True}, "Gradient=0"),
+    ({"MXBlockA": 32, "DataType": "F8", "DestDataType": "b"}, "MXBlockA=MXBlockB=0"),
+    ({"MXBlockB": 32, "DataType": "F8", "DestDataType": "b"}, "MXBlockA=MXBlockB=0"),
+])
+def test_ag_gemm_rejects_b_variants(_gp_gfx942, request, assembler, capsys, problemType, msg):
+    sol, out = _derive_ag(request, assembler, capsys, ProblemType=problemType)
+    assert sol.get("Valid") is False
+    assert "FusedA2A=AGGemm requires " + msg in out
 
 
 @pytest.mark.parametrize("overrides, msg", [

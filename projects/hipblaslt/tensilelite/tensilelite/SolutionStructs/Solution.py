@@ -3123,9 +3123,16 @@ class Solution(collections.abc.Mapping):
           return
 
     if fusedA2A == "AGGemm":
-      if not state["TDMInst"]:
-        reject(state, printRejectionReason, "FusedA2A=AGGemm requires TDMInst")
-        return
+      pt = state["ProblemType"]
+      for bad, need in ((state["TDMInst"] != 3, "TDMInst=3"),
+                        (pt["MXBlockA"] or pt["MXBlockB"], "MXBlockA=MXBlockB=0"),
+                        (pt["SwizzleTensorB"], "SwizzleTensorB=0"),
+                        (pt["TransposeB"], "TransposeB=0"),
+                        (pt["Gradient"], "Gradient=0"),
+                        (state["WavefrontSize"] != 32, "WavefrontSize=32")):
+        if bad:
+          reject(state, printRejectionReason, "FusedA2A=AGGemm requires %s" % need)
+          return
       if _rejectFusedSegmentConfig(state, printRejectionReason, fusedA2A):
         return
 

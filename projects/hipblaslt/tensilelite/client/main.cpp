@@ -1994,7 +1994,7 @@ int main(int argc, const char* argv[])
                                     }
                                 }
                                 if(recvPoison.enabled())
-                                    std::cout << "GemmRS receive-slot poison: "
+                                    std::cout << "receive-slot poison: "
                                               << recvPoison.idleFills() << " idle fills, "
                                               << recvPoison.launchFills()
                                               << " fills after a launch" << std::endl;

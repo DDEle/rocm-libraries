@@ -285,7 +285,8 @@ namespace TensileLite
                                size_t                   rank,
                                ContractionInputs const& peerInputs)
         {
-            return mode != FusedA2A::A2AGemm || peer == rank ? peerInputs.a2aBuf : peerInputs.b;
+            const bool pull = mode == FusedA2A::A2AGemm || mode == FusedA2A::AGGemm;
+            return !pull || peer == rank ? peerInputs.a2aBuf : peerInputs.b;
         }
 
         ProblemInputs const* rankInputs(ContractionInputs&                                 scratch,
@@ -340,6 +341,14 @@ namespace TensileLite
                     throw std::runtime_error(
                         concatenate("[fused-a2a] device ", rank, " has no SDMA queue to a peer."));
             }
+            if(mode == FusedA2A::AGGemm)
+                for(size_t j = 0; j < world; j++)
+                    if(j != rank && !devices[rank]->sdmaQueues[j])
+                        throw std::runtime_error(concatenate("[fused-a2a] device ",
+                                                             rank,
+                                                             " has no SDMA queue to rank ",
+                                                             j,
+                                                             "."));
 #endif
             scratch.fusedA2ACounter = scratch.Synchronizer;
             scratch.fusedA2AMyRank  = (uint32_t)rank;
@@ -360,9 +369,14 @@ namespace TensileLite
             return ranges;
         }
 
-        bool gemmRSSlotReusedBefore(size_t launch, size_t slots, size_t end)
+        bool gemmRSSlotReusedBefore(size_t launch, size_t slots, size_t end, size_t minSlots)
         {
-            return slots >= 2 && launch + slots < end;
+            return slots >= minSlots && launch + slots < end;
+        }
+
+        size_t gemmRSPoisonMinSlots(FusedA2A mode)
+        {
+            return mode == FusedA2A::AGGemm ? 1 : 2;
         }
 
         GemmRSRecvPoison::GemmRSRecvPoison(
@@ -372,9 +386,12 @@ namespace TensileLite
             : m_devices(devices)
         {
             auto const* gemm = dynamic_cast<ContractionProblemGemm const*>(&problem);
-            if(validating && gemm != nullptr && gemm->fusedA2A() == FusedA2A::GemmRS
-               && gemm->world() > 1)
-                m_gemm = gemm;
+            if(validating && gemm != nullptr && gemm->world() > 1
+               && (gemm->fusedA2A() == FusedA2A::GemmRS || gemm->fusedA2A() == FusedA2A::AGGemm))
+            {
+                m_gemm     = gemm;
+                m_minSlots = gemmRSPoisonMinSlots(gemm->fusedA2A());
+            }
         }
 
         void GemmRSRecvPoison::fill(size_t d, size_t slot)
@@ -406,7 +423,7 @@ namespace TensileLite
             if(m_gemm == nullptr || d >= m_gemm->world())
                 return;
             const size_t slots = m_devices[d]->inputArr.size();
-            if(!gemmRSSlotReusedBefore(launch, slots, m_end))
+            if(!gemmRSSlotReusedBefore(launch, slots, m_end, m_minSlots))
                 return;
             ScopedDevice device(m_devices[d]->deviceId);
             fill(d, launch % slots);

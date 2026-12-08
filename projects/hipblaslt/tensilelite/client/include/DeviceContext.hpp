@@ -123,7 +123,7 @@ namespace TensileLite
         int a2aBufClearByte(FusedA2A mode);
 
         // The buffer rank `rank` writes to on peer `peer`: the peer's a2aBuf, or its B for
-        // A2AGemm on another rank.
+        // A2AGemm and AGGemm on another rank.
         void const* peerBuffer(FusedA2A                 mode,
                                size_t                   peer,
                                size_t                   rank,
@@ -149,16 +149,20 @@ namespace TensileLite
             }
         }
 
-        // {offset, bytes} of every other source's slot in rank `rank`'s GemmRS receive buffer.
+        // {offset, bytes} of every other source's slot in rank `rank`'s GemmRS receive buffer or
+        // AGGemm gather buffer.
         std::vector<std::pair<size_t, size_t>>
             gemmRSPeerSlotBytes(ContractionProblemGemm const& problem, size_t rank);
 
         // Whether launch `launch` (rotating slot launch % slots) is followed by another launch of
-        // its slot before launch `end`; false with fewer than 2 slots.
-        bool gemmRSSlotReusedBefore(size_t launch, size_t slots, size_t end);
+        // its slot before launch `end`; false with fewer than `minSlots` slots.
+        bool gemmRSSlotReusedBefore(size_t launch, size_t slots, size_t end, size_t minSlots = 2);
+
+        // Fewest rotating slots with which a launch's slot can be poisoned.
+        size_t gemmRSPoisonMinSlots(FusedA2A mode);
 
         // Fills the gemmRSPeerSlotBytes ranges of every rank with 0xFF (BF16 NaN). Every call is a
-        // no-op unless `validating` and the problem is GemmRS with world > 1.
+        // no-op unless `validating` and the problem is GemmRS or AGGemm with world > 1.
         class GemmRSRecvPoison
         {
         public:
@@ -198,6 +202,7 @@ namespace TensileLite
 
             ContractionProblemGemm const*                      m_gemm = nullptr;
             std::vector<std::shared_ptr<DeviceContext>> const& m_devices;
+            size_t                                             m_minSlots    = 2;
             size_t                                             m_end         = 0;
             size_t                                             m_idleFills   = 0;
             size_t                                             m_launchFills = 0;

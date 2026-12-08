@@ -676,4 +676,25 @@ namespace
         EXPECT_EQ(peers[1][TensileLite::FUSED_A2A_SLOT_DOORBELL], nullptr);
         EXPECT_EQ(peers[1][TensileLite::FUSED_A2A_SLOT_BUF_PTR], recv[1]);
     }
+
+    TEST(FusedA2AEmptyQueues_pre_checkin, APrologueNeedsOneCompleteRemoteQueue)
+    {
+        const hipblasLtExperimentalSdmaQueue_t none{};
+        hipblasLtExperimentalSdmaQueue_t       partial = none;
+        partial.queueBuf                               = reinterpret_cast<void*>(0x40000);
+        const hipblasLtExperimentalSdmaQueue_t someEmpty[4]
+            = {none, fakeQueue(0x10000), none, fakeQueue(0x20000)};
+        const hipblasLtExperimentalSdmaQueue_t allEmpty[4] = {fakeQueue(0x10000), none, none, none};
+        const hipblasLtExperimentalSdmaQueue_t oneHalf[4]
+            = {none, fakeQueue(0x10000), partial, none};
+        const hipblasLtExperimentalSdmaQueue_t complete[4]
+            = {none, fakeQueue(0x10000), fakeQueue(0x20000), fakeQueue(0x30000)};
+        EXPECT_TRUE(rocblaslt::prologueSdmaQueuesValid(someEmpty, 4, 0, true));
+        EXPECT_FALSE(rocblaslt::prologueSdmaQueuesValid(allEmpty, 4, 0, true));
+        EXPECT_FALSE(rocblaslt::prologueSdmaQueuesValid(oneHalf, 4, 0, true));
+        EXPECT_TRUE(rocblaslt::prologueSdmaQueuesValid(&none, 1, 0, true));
+        EXPECT_FALSE(rocblaslt::prologueSdmaQueuesValid(someEmpty, 4, 0, false));
+        EXPECT_TRUE(rocblaslt::prologueSdmaQueuesValid(complete, 4, 0, false));
+        EXPECT_TRUE(rocblaslt::prologueSdmaQueuesValid(&none, 1, 0, false));
+    }
 }

@@ -82,7 +82,7 @@ from .Components.LraTileAssignment import mx2dFreeOffset
 from .Components.GL2Prefetch import GL2PrefetchLoad
 from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.GlobalWriteBatch import GlobalWriteBatchWriter, emitFusedA2AGate, FusedA2ADirect, \
-    emitFusedA2ADirectPrologue, emitFusedRSGate, emitFusedRSRecvWait, fusedRSRecvAdds
+    emitFusedA2ADirectPrologue, emitFusedRSGate, emitFusedRSRecvWait, fusedA2ALoadFlagBase, fusedRSRecvAdds
 from .Components.Signature import FUSED_A2A_A2AGEMM_DONE_OFFSET, FUSED_A2A_A2AGEMM_FLAG_OFFSET, \
     FUSED_A2A_CURSOR_BYTES, FUSED_A2A_DRAIN_SEND, FUSED_A2A_LINE_BYTES, FUSED_A2A_MAX_RANKS, \
     PEER_GROUP_BYTES, fusedA2AKernArgLayout
@@ -11140,6 +11140,188 @@ class KernelWriterAssembly(KernelWriter):
     for reg in (vAddr, vOff, vT, vTok, vRow, vPkt, vLaneOff, vRectX, vLaneStep, vLane,
                 vGK, vDst0, vSrc0, vQBuf):
       self.vgprPool.checkIn(reg)
+    return module
+
+  def agEnqueue(self, kernel, tPB):
+    """Place every remote source's gather copies on this rank's queue to that source: per band
+    one COPY of the source's B rows into this rank's gather buffer and one ATOMIC adding the
+    band's bit to the source's arrival word; one reservation and one submit per queue.
+
+    Runs on the one work-group per rank at WorkGroup0 == 0 and
+    WorkGroup1 == myRank * FusedTokenTiles * Ck; every other path branches to the exit label,
+    where EXEC is full and no register is checked out.
+    """
+    module = Module("agEnqueue")
+    if kernel["ProblemType"]["FusedA2A"] != "AGGemm":
+      return module
+    layout    = fusedA2AKernArgLayout()
+    fusedBase = self.states.fusedA2AKernArgBase
+    ww        = kernel["WavefrontSize"]
+    assert ww == 32 and not self.states.asmCaps["HasSAtomic"], "AGGemm enqueue is gfx1250 wave32"
+    ring      = SdmaRingEmitter(groupImm=fusedBase + layout["peer_0_flagPtr"], gfx1250=True)
+    pkt       = SdmaPacketEmitter(gfx1250=True)
+    execMov   = self.a2aExecMov(kernel)
+    ck        = kernel["ClusterDim"][1]
+    bandRows  = kernel["MacroTile1"] * ck
+    bpe       = int(tPB["bpeGR"])
+    ldb       = self.strideRef("B", tPB["tileIdx"])
+    nToken    = self.sizeRef(tPB["tileIdx"])
+    numWaves  = kernel["NumThreads"] // ww
+    bandBytes = (COPY_PACKET_DWORDS + ATOMIC_PACKET_DWORDS) * 4
+
+    exitLbl = Label(self.labels.getNameInc("ag_enqueue_exit"), "")
+    toExit  = exitLbl.getLabelName()
+    qLoop   = Label(self.labels.getNameInc("ag_enqueue_queue_loop"), "one source queue per pass")
+
+    rankW = self.sgprPool.checkOutAligned(2, 2, tag="agEnq_rankW", preventOverflow=False)
+    rank, world = rankW, rankW + 1
+    module.add(SCmpLgU32(src0=sgpr("WorkGroup0"), src1=0, comment="fused-AG enqueue: begin"))
+    module.add(SCBranchSCC1(labelName=toExit, comment="not peer column 0"))
+    module.add(SCmpLtI32(src0=sgpr("FusedAGSrc"), src1=0, comment="own segment?"))
+    module.add(SCBranchSCC0(labelName=toExit, comment="remote unit"))
+    if ck > 1:
+      module.add(SAndB32(dst=sgpr(rank), src0=sgpr("WorkGroup1"), src1=ck - 1, comment="WorkGroup1 % Ck"))
+      module.add(SCBranchSCC1(labelName=toExit, comment="not peer row 0"))
+    module.add(SCmpEQU32(src0=sgpr("FusedNShard"), src1=nToken, comment="one rank?"))
+    module.add(SCBranchSCC1(labelName=toExit, comment="no remote source"))
+    module.add(SLoadB64(dst=sgpr(rankW, 2), base=sgpr("KernArgAddress", 2),
+                        soffset=hex(fusedBase + layout["FusedMyRank"]), comment="myRank, W"))
+    module.add(SWaitCnt(kmcnt=0, comment="wait myRank, W"))
+    i = self.sgprPool.checkOut(1, tag="agEnq_queue", preventOverflow=False)
+    module.add(SMulI32(dst=sgpr(i), src0=sgpr(rank), src1=sgpr("FusedTokenTiles"),
+                       comment="myRank * segBands"))
+    if ck > 1:
+      module.add(SLShiftLeftB32(dst=sgpr(i), shiftHex=int(log2(ck)), src=sgpr(i),
+                                comment="own first band's WorkGroup1"))
+    module.add(SCmpLgU32(src0=sgpr(i), src1=sgpr("WorkGroup1"), comment="the enqueuer's tile?"))
+    module.add(SCBranchSCC1(labelName=toExit, comment="not the enqueuer"))
+
+    nq      = self.sgprPool.checkOut(1, tag="agEnq_queues", preventOverflow=False)
+    blkMask = self.sgprPool.checkOut(1, tag="agEnq_bandLanes", preventOverflow=False)
+    module.add(VReadfirstlaneB32(dst=sgpr(i), src=vgpr("Serial"), comment="wave's first thread"))
+    module.add(SLShiftRightB32(dst=sgpr(i), shiftHex=int(log2(ww)), src=sgpr(i), comment="wave id"))
+    module.add(SSubU32(dst=sgpr(nq), src0=sgpr(world), src1=1, comment="remote queues = W - 1"))
+    module.add(SCmpGeU32(src0=sgpr(i), src1=sgpr(nq), comment="wave without a queue?"))
+    module.add(SCBranchSCC1(labelName=toExit, comment="no queue for this wave"))
+
+    module.addComment1("AG: the packet dwords every band shares, one band per lane")
+    vQBuf    = self.vgprPool.checkOutAligned(2, 2, tag="agEnq_queueBuf")
+    vLane    = self.vgprPool.checkOut(1, tag="agEnq_lane")
+    vLaneOff = self.vgprPool.checkOut(1, tag="agEnq_laneOff")
+    vOff     = self.vgprPool.checkOutAligned(2, 2, tag="agEnq_bandOffset")
+    vPkt     = self.vgprPool.checkOutAligned(16, 4, tag="agEnq_copy")
+    vSig     = self.vgprPool.checkOutAligned(ATOMIC_PACKET_DWORDS, 4, tag="agEnq_atomic")
+    vAddr    = self.vgprPool.checkOutAligned(2, 2, tag="agEnq_ringAddr")
+    vTmp     = self.vgprPool.checkOut(3, tag="agEnq_pitchSliceRows")
+    module.add(VAndB32(dst=vgpr(vLane), src0=ww - 1, src1=vgpr("Serial"), comment="lane id = band"))
+    module.add(VMulU32U24(dst=vgpr(vLaneOff), src0=bandBytes, src1=vgpr(vLane),
+                          comment="the band's ring offset"))
+    module.add(VMulU32U24(dst=vgpr(vTmp + 2), src0=bandRows, src1=vgpr(vLane), comment="band's first row"))
+    module.add(VMulLOU32(dst=vgpr(vOff), src0=vgpr(vTmp + 2), src1=ldb, comment="row * ldb lo"))
+    module.add(VMulHIU32(dst=vgpr(vOff + 1), src0=vgpr(vTmp + 2), src1=ldb, comment="row * ldb hi"))
+    module.add(VLShiftLeftB64(dst=vgpr(vOff, 2), shiftHex=log2(bpe), src=vgpr(vOff, 2),
+                              comment="elements -> bytes"))
+    module.add(VLShiftRightB32(dst=vgpr(vTmp), shiftHex=pkt.packetElementLog2 - log2(bpe), src=ldb,
+                               comment="ldb in packet elements"))
+    module.add(VLShiftLeftB32(dst=vgpr(vTmp + 1), shiftHex=log2(bandRows), src=vgpr(vTmp),
+                              comment="slice = band rows"))
+    pkt.emitBuildCopyPacketUniformV(module, vPkt, vTmp, vTmp + 1)
+    module.add(VMovB32(dst=vgpr(vTmp + 1), src=bandRows, comment="rect_y = band rows"))
+    pkt.emitBuildCopyRectV(module, vPkt, vTmp, vTmp + 1)
+    pkt.emitBuildAtomicPacketUniformV(module, vSig)
+    module.add(VLShiftLeftB32(dst=vgpr(vSig + 3), shiftHex=vgpr(vLane), src=vgpr(vSig + 3),
+                              comment="ATOMIC DW3: 1 << band"))
+    module.add(VCmpGtU32(dst=sgpr(blkMask), src0=sgpr("FusedTokenTiles"), src1=vgpr(vLane),
+                         comment="lanes holding a band"))
+    self.vgprPool.checkIn(vTmp)
+
+    module.add(qLoop)
+    size    = self.sgprPool.checkOut(1, tag="agEnq_size", preventOverflow=False)
+    src     = self.sgprPool.checkOut(1, tag="agEnq_source", preventOverflow=False)
+    peerGrp = self.sgprPool.checkOut(1, tag="agEnq_peerGroup", preventOverflow=False)
+    curOff  = self.sgprPool.checkOut(1, tag="agEnq_cursorOff", preventOverflow=False)
+    pad     = self.sgprPool.checkOut(1, tag="agEnq_pad", preventOverflow=False)
+    cached  = self.sgprPool.checkOutAligned(2, 2, tag="agEnq_cachedIdx", preventOverflow=False)
+    cur     = self.sgprPool.checkOutAligned(2, 2, tag="agEnq_cur", preventOverflow=False)
+
+    module.add(SAddU32(dst=sgpr(src), src0=sgpr(rank), src1=sgpr(i), comment="myRank + queue"))
+    module.add(SAddU32(dst=sgpr(src), src0=sgpr(src), src1=1, comment="source = myRank + 1 + queue"))
+    module.add(SSubU32(dst=sgpr(peerGrp), src0=sgpr(src), src1=sgpr(world), comment="source - W"))
+    module.add(SCmpGeU32(src0=sgpr(src), src1=sgpr(world), comment="source >= W?"))
+    module.add(SCSelectB32(dst=sgpr(src), src0=sgpr(peerGrp), src1=sgpr(src), comment="wrap source once at W"))
+    module.add(SMulI32(dst=sgpr(peerGrp), src0=sgpr(src), src1=PEER_GROUP_BYTES,
+                       comment="peer group offset = source * %u" % PEER_GROUP_BYTES))
+    module.add(SLShiftLeftB32(dst=sgpr(curOff), shiftHex=int(log2(CURSOR_PAIR_BYTES)), src=sgpr(src),
+                              comment="cursor pair offset = source * %u" % CURSOR_PAIR_BYTES))
+    self.a2aOneLane(kernel, module, lambda m: ring.emitSeedCursorsAndCache(
+        m, self, peerGrp, "FusedCounterPtr", curOff, cached))
+    module.add(SMulI32(dst=sgpr(size), src0=sgpr("FusedTokenTiles"), src1=bandBytes,
+                       comment="reservation = one COPY and one ATOMIC per band"))
+    self.a2aOneLane(kernel, module, lambda m: ring.emitReserveQueueSpace(
+        m, self, peerGrp, "FusedCounterPtr", curOff, cached, sgpr(size), cur, pad))
+    self.sgprPool.checkIn(cached)
+    self.sgprPool.checkIn(curOff)
+    pending = self.sgprPool.checkOutAligned(2, 2, tag="agEnq_pending", preventOverflow=False)
+    module.add(SMovB64(dst=sgpr(pending, 2), src=sgpr(cur, 2), comment="pending = reserved base"))
+
+    module.addComment1("AG: this queue's source B, own gather buffer and arrival word")
+    srcB    = self.sgprPool.checkOutAligned(2, 2, tag="agEnq_srcB", preventOverflow=False)
+    queue   = self.sgprPool.checkOutAligned(2, 2, tag="agEnq_queueBuf", preventOverflow=False)
+    ownQuad = self.sgprPool.checkOutAligned(4, 4, tag="agEnq_ownFlagBuf", preventOverflow=False)
+    off     = self.sgprPool.checkOutAligned(2, 2, tag="agEnq_dstOffset", preventOverflow=False)
+    module.add(peerLoad(ring.groupImm, SLoadB64, sgpr(srcB, 2), peerGrp, OFF_bufPtr, "source B base"))
+    module.add(peerLoad(ring.groupImm, SLoadB64, sgpr(queue, 2), peerGrp, OFF_queueBuf, "queueBuf pointer"))
+    module.add(SMulI32(dst=sgpr(size), src0=sgpr(rank), src1=PEER_GROUP_BYTES,
+                       comment="own peer group offset"))
+    fusedA2ALoadFlagBase(module, self, ownQuad, size)
+    module.add(VMovB32(dst=vgpr(vQBuf), src=sgpr(queue), comment="queueBuf lo"))
+    module.add(VMovB32(dst=vgpr(vQBuf + 1), src=sgpr(queue + 1), comment="queueBuf hi"))
+    module.add(SMulI32(dst=sgpr(size), src0=sgpr(src), src1=sgpr("FusedNShard"), comment="source * segN"))
+    module.addModuleAsFlatItems(self.s_mul_u64_u32(sgpr(off), sgpr(off + 1), sgpr(size), ldb,
+                                                   comment="source * segN * ldb"))
+    module.add(SLShiftLeftB64(dst=sgpr(off, 2), src=sgpr(off, 2), shiftHex=log2(bpe),
+                              comment="elements -> bytes"))
+    module.add(SAddU64(dst=sgpr(ownQuad + 2, 2), src0=sgpr(ownQuad + 2, 2), src1=sgpr(off, 2),
+                       comment="own gather buffer + source's segment"))
+    module.add(SLShiftLeftB32(dst=sgpr(size), shiftHex=2, src=sgpr(src), comment="source * 4"))
+    module.add(SAddU32(dst=sgpr(ownQuad), src0=sgpr(ownQuad), src1=sgpr(size), comment="arrival word lo"))
+    module.add(SAddCU32(dst=sgpr(ownQuad + 1), src0=sgpr(ownQuad + 1), src1=0, comment="arrival word hi"))
+    for reg in (off, queue):
+      self.sgprPool.checkIn(reg)
+
+    ring.emitPadV(module, self, vQBuf, pending, pad, vLane, vPkt + 8, ww)
+    for dw, base, what in ((COPY_DW_SRC, srcB, "src"), (COPY_DW_DST, ownQuad + 2, "dst")):
+      module.add(VAddCOU32(dst=vgpr(vPkt + dw), dst1=VCC(), src0=sgpr(base), src1=vgpr(vOff),
+                           comment="COPY %s base lo" % what))
+      module.add(VAddCCOU32(dst=vgpr(vPkt + dw + 1), dst1=VCC(), src0=sgpr(base + 1),
+                            src1=vgpr(vOff + 1), src2=VCC(), comment="COPY %s base hi" % what))
+    module.add(VMovB32(dst=vgpr(vSig + SIGNAL_DW_ADDR), src=sgpr(ownQuad), comment="signal DW1: addr lo"))
+    module.add(VMovB32(dst=vgpr(vSig + SIGNAL_DW_ADDR + 1), src=sgpr(ownQuad + 1),
+                       comment="signal DW2: addr hi"))
+    ring.emitLaneRingAddrV(module, self, vAddr, vQBuf, pending, vLaneOff)
+    for vSrc, dwords, offset in ((vPkt, COPY_PACKET_DWORDS, 0), (vSig, ATOMIC_PACKET_DWORDS, COPY_PACKET_DWORDS * 4)):
+      module.add(execMov(dst=EXEC(), src=sgpr(blkMask), comment="lanes holding a band"))
+      ring.emitStorePacketV(module, vAddr, vSrc, dwords, byteOffset=offset)
+      module.add(execMov(dst=EXEC(), src=-1, comment="restore EXEC = full"))
+    module.add(SMulI32(dst=sgpr(pad), src0=sgpr("FusedTokenTiles"), src1=bandBytes, comment="queue's bytes"))
+    module.add(SAddU32(dst=sgpr(pending), src0=sgpr(pending), src1=sgpr(pad), comment="pending += queue bytes"))
+    module.add(SAddCU32(dst=sgpr(pending + 1), src0=sgpr(pending + 1), src1=0, comment="pending hi carry"))
+    module.add(SLShiftLeftB32(dst=sgpr(size), shiftHex=int(log2(CURSOR_PAIR_BYTES)), src=sgpr(src),
+                              comment="cursor pair offset = source * %u" % CURSOR_PAIR_BYTES))
+    self.a2aOneLane(kernel, module, lambda m: ring.emitSubmitPacket(
+        m, self, peerGrp, "FusedCounterPtr", size, cur, pending, turnAtOrPast=False))
+    for reg in (ownQuad, srcB, pending, cur, pad, peerGrp, src, size):
+      self.sgprPool.checkIn(reg)
+
+    module.add(SAddU32(dst=sgpr(i), src0=sgpr(i), src1=numWaves, comment="next queue of this wave"))
+    module.add(SCmpLtU32(src0=sgpr(i), src1=sgpr(nq), comment="queue left?"))
+    module.add(SCBranchSCC1(labelName=qLoop.getLabelName(), comment="next queue"))
+    for reg in (vAddr, vSig, vPkt, vOff, vLaneOff, vLane, vQBuf):
+      self.vgprPool.checkIn(reg)
+    for reg in (blkMask, nq, i, rankW):
+      self.sgprPool.checkIn(reg)
+    module.add(exitLbl)
+    module.add(execMov(dst=EXEC(), src=-1, comment="fused-AG enqueue: end"))
     return module
 
   def a2aLoadFlagPtr(self, module, dst, tmp, rank, grp, who):

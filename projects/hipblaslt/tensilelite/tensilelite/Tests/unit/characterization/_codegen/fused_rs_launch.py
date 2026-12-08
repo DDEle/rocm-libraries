@@ -100,6 +100,11 @@ def emit(cluster_dim=None, wait=0):
                                         cluster_dim=list(cluster_dim) if cluster_dim else None)
 
 
+ENQUEUE_BEGIN = "fused-AG enqueue: begin"
+ENQUEUE_END = "fused-AG enqueue: end"
+ENQUEUE_SGPRS = ("WorkGroup0", "WorkGroup1", "FusedAGSrc", "FusedTokenTiles", "FusedNShard")
+
+
 def f32(b):
     return struct.unpack("<f", struct.pack("<I", b & M32))[0]
 
@@ -143,10 +148,12 @@ class Kernel:
         self.mt0, self.mt1 = (int(x) for x in re.search(r"_MT(\d+)x(\d+)x", src).groups())
         self.lines = [_split(ln) for ln in src.splitlines()]
         self.sets = {}
+        self.first_sets = {}
         for code, _c in self.lines:
             m = re.fullmatch(r"\.set (\w+), (.+)", code)
             if m:
                 self.sets[m.group(1)] = m.group(2).strip()
+                self.first_sets.setdefault(m.group(1), m.group(2).strip())
         self.labels = {}
         for i, (code, _c) in enumerate(self.lines):
             m = re.fullmatch(r"([\w.]+):", code)
@@ -169,12 +176,21 @@ class Kernel:
     def eval(self, expr):
         total = 0
         for sign, term in re.findall(r"([+-]?)\s*([\w]+)", expr):
-            value = int(term) if term.isdigit() else self.eval(self.sets[term])
+            if term.isdigit():
+                value = int(term)
+            else:
+                value = self.eval(self.first_sets[term] if self.sets[term] == "UNDEF" else self.sets[term])
             total += -value if sign == "-" else value
         return total
 
     def sreg(self, name):
         return self.eval(name)
+
+    def window(self, begin, end):
+        """(first, last) index into `lines` of the instructions commented `begin` and `end`."""
+        first = next(i for i, (code, c) in enumerate(self.lines) if code and c == begin)
+        last = next(i for i, (code, c) in enumerate(self.lines) if code and c == end)
+        return first, last
 
     def wait_end(self, wait):
         """Line of the end label of the RECV wait at line `wait`."""
@@ -247,6 +263,8 @@ _VALU_U32 = {
     "v_add_lshl_u32": lambda a, b, c: (a + b) << (c & 31) & M32,
     "v_mul_lo_u32": lambda a, b: a * b & M32,
     "v_sub_nc_u32": lambda a, b: a - b & M32,
+    "v_mul_u32_u24": lambda a, b: (a & 0xFFFFFF) * (b & 0xFFFFFF) & M32,
+    "v_mul_hi_u32": lambda a, b: a * b >> 32,
 }
 _VALU_F32 = {
     "v_mul_f32": lambda a, b: f32_bits(f32(a) * f32(b)),
@@ -275,8 +293,8 @@ class Launch:
 class World:
     """The memory of W ranks and their SDMA queues."""
 
-    def __init__(self, kernel, world, r_units, seg_bands, drain):
-        self.k, self.w, self.drain = kernel, world, drain
+    def __init__(self, kernel, world, r_units, seg_bands, drain, ag_k=0):
+        self.k, self.w, self.drain, self.ag_k = kernel, world, drain, ag_k
         self.n0, self.n1 = r_units * kernel.cs, world * seg_bands * kernel.ck
         self.m, self.n = self.n0 * kernel.mt0, self.n1 * kernel.mt1
         self.seg_bands, self.seg_n = seg_bands, self.n // world
@@ -289,7 +307,8 @@ class World:
             for slot in range(2):
                 ka = self.kernarg(r, slot) + kernel.fused_base
                 for j in range(world):
-                    for name, addr in (("flagPtr", self.flags(j, slot)), ("bufPtr", self.recv(j, slot)),
+                    for name, addr in (("flagPtr", self.flags(j, slot)),
+                                       ("bufPtr", self.b(j, slot) if ag_k and j != r else self.recv(j, slot)),
                                        ("queueBuf", self.queue(r, j)), ("rptr", self.rptr(r, j)),
                                        ("wptr", self.rptr(r, j) + 8), ("doorbell", self.rptr(r, j) + 16)):
                         self.store64(ka + layout["peer_%d_%s" % (j, name)], addr)
@@ -302,6 +321,7 @@ class World:
     # Rotating slot `s` (kernarg, D, receive buffer, counters) and flag channel `s`; launch n uses n % 2.
     kernarg = staticmethod(lambda r, s=0: 0x10_0000_0000 + r * 0x1_0000_0000 + s * 0x1000_0000)
     d = staticmethod(lambda r, s=0: 0x20_0000_0000 + r * 0x1_0000_0000 + s * 0x8000_0000)
+    b = staticmethod(lambda r, s=0: 0x80_0000_0000 + r * 0x1_0000_0000 + s * 0x8000_0000)
     recv = staticmethod(lambda r, s=0: 0x30_0000_0000 + r * 0x1_0000_0000 + s * 0x8000_0000)
     flags = staticmethod(lambda r, s=0: 0x40_0000_0000 + r * 0x1_0000 + s * 0x1000)
     counters = staticmethod(lambda r, s=0: 0x50_0000_0000 + r * 0x10_0000 + s * 0x8_0000)
@@ -367,6 +387,33 @@ class World:
         for pc in range(first, last + 1):
             assert self._step(None, rank, st, pc) == pc + 1, f"line {pc}: branch inside the remap"
         return {"s[sgpr%s]" % name: s[k.sreg("sgpr" + name)] for name in names}
+
+    def run_window(self, launch, rank, reg, window):
+        """Every wave of one work-group of `rank`, one after another, from line window[0] to window[1] of the
+        AGGemm kernel, from the remap's registers `reg`; the executed opcodes.  Fails unless EXEC is full
+        on reaching the last line."""
+        k = self.k
+        ops = []
+        for wave in range(k.waves):
+            s = {k.sreg("sgpr" + name): reg["s[sgpr%s]" % name] for name in ENQUEUE_SGPRS}
+            s[k.sreg("sgprSizeJ")], s[k.sreg("sgprStrideB1J")] = self.n, self.ag_k
+            for name, value in (("KernArgAddress", self.kernarg(rank)), ("FusedCounterPtr", self.counters(rank))):
+                s[k.sreg("sgpr" + name)], s[k.sreg("sgpr" + name) + 1] = value & M32, value >> 32
+            v = {k.sreg("vgprSerial"): [wave * LANES + i for i in range(LANES)]}
+            st = dict(s=s, v=v, scc=None, exec=M32, vcc=0, wave=wave, pending=[], busy={})
+            pc, steps = window[0], 0
+            while True:
+                steps += 1
+                if steps > _SPIN_LIMIT:
+                    raise Hang(f"rank {rank} wave {wave}: {steps} instructions")
+                ins = k.decode(pc)
+                if ins:
+                    ops.append(ins[0])
+                if pc == window[1]:
+                    assert st["exec"] == M32, f"rank {rank} wave {wave}: EXEC {st['exec']:#x} at the exit"
+                    break
+                pc = self._step(launch, rank, st, pc)
+        return ops
 
     def work_groups(self, rank):
         """[(u, wg0, wg1, registers after the remap)] in dispatch order."""
@@ -552,9 +599,21 @@ class World:
                 ws(a[0], self.mem.get(addr + 4 * i, 0), i)
         elif op == "v_readfirstlane_b32":
             ws(a[0], rd(a[1], lanes[0] if lanes else 0))
-        elif op in ("v_cmp_ne_u32", "v_cmp_ge_u32"):
-            cmp = (lambda x, y: x != y) if op == "v_cmp_ne_u32" else (lambda x, y: x >= y)
-            st["vcc"] = sum(1 << i for i in lanes if cmp(rd(a[1], i), rd(a[2], i)))
+        elif op in ("v_cmp_ne_u32", "v_cmp_ge_u32", "v_cmp_gt_u32"):
+            cmp = {"v_cmp_ne_u32": lambda x, y: x != y, "v_cmp_ge_u32": lambda x, y: x >= y,
+                   "v_cmp_gt_u32": lambda x, y: x > y}[op]
+            mask = sum(1 << i for i in lanes if cmp(rd(a[1], i), rd(a[2], i)))
+            if a[0][0] == "vcc_lo":
+                st["vcc"] = mask
+            else:
+                ws(a[0], mask)
+        elif op == "v_lshlrev_b64":
+            for i in lanes:
+                wv64(a[0], i, rd64v(a[2], i) << (rd(a[1], i) & 63))
+        elif op == "s_min_u32":
+            x, y = rd(a[1]), rd(a[2])
+            ws(a[0], min(x, y))
+            st["scc"] = int(x < y)
         elif op == "v_cvt_f64_u32":
             for i in lanes:
                 wv64(a[0], i, f64_bits(float(rd(a[1], i))))

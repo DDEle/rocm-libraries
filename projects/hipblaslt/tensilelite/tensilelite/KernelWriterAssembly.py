@@ -11142,6 +11142,60 @@ class KernelWriterAssembly(KernelWriter):
       self.vgprPool.checkIn(reg)
     return module
 
+  def a2aLoadFlagPtr(self, module, dst, tmp, rank, grp, who):
+    layout = fusedA2AKernArgLayout()
+    base   = self.states.fusedA2AKernArgBase
+    module.add(SMulI32(dst=sgpr(tmp), src0=sgpr(rank), src1=PEER_GROUP_BYTES, comment=grp))
+    module.add(peerLoad(base + layout["peer_0_flagPtr"], SLoadB64, dst, tmp, OFF_flagPtr,
+                        "%s flagPtr" % who))
+    module.add(SWaitCnt(kmcnt=0, comment="wait %s flagPtr" % who))
+
+  def a2aPublishDone(self, kernel, module, rank, w, peerIdx, ptr, tmp, vOff, vData, doneOffset):
+    """Lane 0: for every peer s != rank, store 1 at peer s's flag block + doneOffset + 4 * rank
+    (system scope). rank, w, peerIdx and tmp are SGPR names or indices, ptr an aligned pair."""
+    pubLbl  = Label(self.labels.getNameInc("a2a_publish_done"), "")
+    nextLbl = Label(self.labels.getNameInc("a2a_publish_next"), "")
+    module.add(self.a2aExecMov(kernel)(dst=EXEC(), src=1, comment="lane 0"))
+    module.add(VMovB32(dst=vgpr(vData), src=1))
+    module.add(SLShiftLeftB32(dst=sgpr(tmp), shiftHex=2, src=sgpr(rank), comment="myRank * 4"))
+    module.add(VMovB32(dst=vgpr(vOff), src=sgpr(tmp), comment="done[myRank] offset"))
+    module.add(SMovB32(dst=sgpr(peerIdx), src=0, comment="peer s = 0"))
+    module.add(pubLbl)
+    module.add(SCmpEQU32(src0=sgpr(peerIdx), src1=sgpr(rank), comment="s == myRank?"))
+    module.add(SCBranchSCC1(labelName=nextLbl.getLabelName(), comment="skip self"))
+    self.a2aLoadFlagPtr(module, sgpr(ptr, 2), tmp, peerIdx, "peer group offset", "peer s")
+    module.add(GlobalStoreB32(vaddr=vgpr(vOff), src=vgpr(vData), saddr=sgpr(ptr, 2),
+                              modifier=self.a2aSysModifier(doneOffset, True),
+                              comment="peer s done[myRank] = 1 (system scope)"))
+    module.add(nextLbl)
+    module.add(SAddU32(dst=sgpr(peerIdx), src0=sgpr(peerIdx), src1=1, comment="s + 1"))
+    module.add(SCmpLtU32(src0=sgpr(peerIdx), src1=sgpr(w), comment="s < W?"))
+    module.add(SCBranchSCC1(labelName=pubLbl.getLabelName(), comment="next peer"))
+    module.add(self.a2aExecMov(kernel)(dst=EXEC(), src=-1, comment="restore EXEC = full"))
+
+  def a2aSpinDone(self, kernel, module, flagPtr, doneOffset, watchdog=None):
+    """EXEC holds the lanes to poll, lane s reading done[s] of the flag block at flagPtr. Spins
+    until every polled done[s] is set, clears them and restores EXEC = full."""
+    spinLbl = Label(self.labels.getNameInc("a2a_drain_send_spin"), "")
+    vOff = self.vgprPool.checkOut(1, tag="a2aSpinDone_offset")
+    vVal = self.vgprPool.checkOut(1, tag="a2aSpinDone_value")
+    module.add(VLShiftLeftB32(dst=vgpr(vOff), shiftHex=2, src=vgpr("Serial"),
+                              comment="done[s] offset"))
+    module.add(spinLbl)
+    module.add(GlobalLoadB32(dst=vgpr(vVal), vaddr=vgpr(vOff), saddr=sgpr(flagPtr, 2),
+                             modifier=self.a2aSysModifier(doneOffset, False),
+                             comment="poll done[s] at system scope"))
+    module.add(SWaitCnt(vlcnt=0, comment="wait the done poll"))
+    module.add(VCmpEQU32(dst=VCC(), src0=0, src1=vgpr(vVal), comment="any done[s] == 0?"))
+    module.add(SCBranchVCCNZ(labelName=spinLbl.getLabelName(), comment="a peer is still reading"))
+    module.add(VMovB32(dst=vgpr(vVal), src=0))
+    module.add(GlobalStoreB32(vaddr=vgpr(vOff), src=vgpr(vVal), saddr=sgpr(flagPtr, 2),
+                              modifier=self.a2aSysModifier(doneOffset, True),
+                              comment="done[s] = 0 (system scope)"))
+    module.add(self.a2aExecMov(kernel)(dst=EXEC(), src=-1, comment="restore EXEC = full"))
+    self.vgprPool.checkIn(vVal)
+    self.vgprPool.checkIn(vOff)
+
   def a2aExitTally(self, kernel):
     """Count this work-group out of its token block, and the token block out of the
     grid. The grid's last work-group clears the flag block and the SDMA cursors and,
@@ -11158,8 +11212,6 @@ class KernelWriterAssembly(KernelWriter):
     ww      = kernel["WavefrontSize"]
     endLbl  = Label(self.labels.getNameInc("a2a_exit_tally_end"), "")
     clrLbl  = Label(self.labels.getNameInc("a2a_clear_flags"), "")
-    pubLbl  = Label(self.labels.getNameInc("a2a_publish_done"), "")
-    nextLbl = Label(self.labels.getNameInc("a2a_publish_next"), "")
 
     # Past the last segment switch; its registers carry the drain state from here on.
     module.add(RegSet("s", "sgprA2ADrainArmed",  self.sgprs["A2AShardIdx"]))
@@ -11230,32 +11282,12 @@ class KernelWriterAssembly(KernelWriter):
                        comment="drain-send?"))
     module.add(SCBranchSCC0(labelName=endLbl.getLabelName(), comment="no"))
 
-    def loadFlagPtr(dst, rank, grp, who):
-      module.add(SMulI32(dst=sgpr(tmp), src0=sgpr(rank), src1=PEER_GROUP_BYTES, comment=grp))
-      module.add(peerLoad(base + layout["peer_0_flagPtr"], SLoadB64, dst, tmp, OFF_flagPtr,
-                          "%s flagPtr" % who))
-      module.add(SWaitCnt(kmcnt=0, comment="wait %s flagPtr" % who))
-
     # A2ADrainFlagPtr aliases FusedCounterPtr from here on.
     module.add(RegSet("s", "sgprA2ADrainFlagPtr", self.sgprs["FusedCounterPtr"]))
-    loadFlagPtr(sgpr("A2ADrainFlagPtr", 2), "A2ADrainMyRank", "my peer group offset", "my")
-    module.add(self.a2aExecMov(kernel)(dst=EXEC(), src=1, comment="lane 0"))
-    module.add(VMovB32(dst=vgpr(vData), src=1))
-    module.add(SLShiftLeftB32(dst=sgpr(tmp), shiftHex=2, src=sgpr("A2ADrainMyRank"), comment="myRank * 4"))
-    module.add(VMovB32(dst=vgpr(vOff), src=sgpr(tmp), comment="done[myRank] offset"))
-    module.add(SMovB32(dst=sgpr("A2AShardIdx"), src=0, comment="peer s = 0"))
-    module.add(pubLbl)
-    module.add(SCmpEQU32(src0=sgpr("A2AShardIdx"), src1=sgpr("A2ADrainMyRank"), comment="s == myRank?"))
-    module.add(SCBranchSCC1(labelName=nextLbl.getLabelName(), comment="skip self"))
-    loadFlagPtr(sgpr(ptr, 2), "A2AShardIdx", "peer group offset", "peer s")
-    module.add(GlobalStoreB32(vaddr=vgpr(vOff), src=vgpr(vData), saddr=sgpr(ptr, 2),
-                              modifier=self.a2aSysModifier(FUSED_A2A_A2AGEMM_DONE_OFFSET, True),
-                              comment="peer s done[myRank] = 1 (system scope)"))
-    module.add(nextLbl)
-    module.add(SAddU32(dst=sgpr("A2AShardIdx"), src0=sgpr("A2AShardIdx"), src1=1, comment="s + 1"))
-    module.add(SCmpLtU32(src0=sgpr("A2AShardIdx"), src1=sgpr("A2AW"), comment="s < W?"))
-    module.add(SCBranchSCC1(labelName=pubLbl.getLabelName(), comment="next peer"))
-    module.add(self.a2aExecMov(kernel)(dst=EXEC(), src=-1, comment="restore EXEC = full"))
+    self.a2aLoadFlagPtr(module, sgpr("A2ADrainFlagPtr", 2), tmp, "A2ADrainMyRank",
+                        "my peer group offset", "my")
+    self.a2aPublishDone(kernel, module, "A2ADrainMyRank", "A2AW", "A2AShardIdx", ptr, tmp, vOff, vData,
+                        FUSED_A2A_A2AGEMM_DONE_OFFSET)
     module.add(SMovB32(dst=sgpr("A2ADrainArmed"), src=1, comment="arm the drain-send wait"))
     self.vgprPool.checkIn(vData)
     self.vgprPool.checkIn(vOff)
@@ -11270,11 +11302,8 @@ class KernelWriterAssembly(KernelWriter):
     if kernel["ProblemType"]["FusedA2A"] != "A2AGemm":
       return module
     endLbl  = Label(self.labels.getNameInc("a2a_drain_send_end"), "")
-    spinLbl = Label(self.labels.getNameInc("a2a_drain_send_spin"), "")
     module.add(SCmpEQU32(src0=sgpr("A2ADrainArmed"), src1=0, comment="armed?"))
     module.add(SCBranchSCC1(labelName=endLbl.getLabelName(), comment="no"))
-    vOff = self.vgprPool.checkOut(1, tag="a2aDrainSendWait_offset")
-    vVal = self.vgprPool.checkOut(1, tag="a2aDrainSendWait_value")
     with self.allocTmpSgpr(3, alignment=2, tag="a2aDrainSendWait_mask") as tmpSgprInfo:
       mask = tmpSgprInfo.idx
       bit  = tmpSgprInfo.idx + 2
@@ -11290,22 +11319,7 @@ class KernelWriterAssembly(KernelWriter):
                            comment="drop my own lane"))
       module.add(self.a2aExecMov(kernel)(dst=EXEC(), src=sgpr(mask, self.states.laneSGPRCount),
                                          comment="lane s polls done[s]"))
-    module.add(VLShiftLeftB32(dst=vgpr(vOff), shiftHex=2, src=vgpr("Serial"),
-                              comment="done[s] offset"))
-    module.add(spinLbl)
-    module.add(GlobalLoadB32(dst=vgpr(vVal), vaddr=vgpr(vOff), saddr=sgpr("A2ADrainFlagPtr", 2),
-                             modifier=self.a2aSysModifier(FUSED_A2A_A2AGEMM_DONE_OFFSET, False),
-                             comment="poll done[s] at system scope"))
-    module.add(SWaitCnt(vlcnt=0, comment="wait the done poll"))
-    module.add(VCmpEQU32(dst=VCC(), src0=0, src1=vgpr(vVal), comment="any done[s] == 0?"))
-    module.add(SCBranchVCCNZ(labelName=spinLbl.getLabelName(), comment="a peer is still reading"))
-    module.add(VMovB32(dst=vgpr(vVal), src=0))
-    module.add(GlobalStoreB32(vaddr=vgpr(vOff), src=vgpr(vVal), saddr=sgpr("A2ADrainFlagPtr", 2),
-                              modifier=self.a2aSysModifier(FUSED_A2A_A2AGEMM_DONE_OFFSET, True),
-                              comment="done[s] = 0 (system scope)"))
-    module.add(self.a2aExecMov(kernel)(dst=EXEC(), src=-1, comment="restore EXEC = full"))
-    self.vgprPool.checkIn(vVal)
-    self.vgprPool.checkIn(vOff)
+    self.a2aSpinDone(kernel, module, "A2ADrainFlagPtr", FUSED_A2A_A2AGEMM_DONE_OFFSET)
     module.add(endLbl)
     return module
 

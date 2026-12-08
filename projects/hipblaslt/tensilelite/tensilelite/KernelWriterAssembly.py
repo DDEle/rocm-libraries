@@ -4476,6 +4476,7 @@ class KernelWriterAssembly(KernelWriter):
       module.add(deepcopy(moduleWg))
       module.add(self.occupancyProbe(kernel))
       module.add(self.clusterPadEarlyExit(kernel))
+      module.add(self.a2aTailCopy(kernel, tPB))
       if not isPersistent(kernel):
         if clusterEnabled(kernel["ClusterDim"]):
           module.add(SBranch(labelName=labelMultiGemmEnd.getLabelName(), comment="Already using 3D WorkGroups, skip remap"))
@@ -4764,6 +4765,7 @@ class KernelWriterAssembly(KernelWriter):
       module.add(earlyReturnModule)
 
       module.add(self.clusterPadEarlyExit(kernel))
+      module.add(self.a2aTailCopy(kernel, tPB))
       if not isPersistent(kernel):
         if clusterEnabled(kernel["ClusterDim"]):
           module.add(SBranch(labelName=labelMultiGemmEnd.getLabelName(), comment="Already using 3D WorkGroups, skip remap"))
@@ -10870,6 +10872,122 @@ class KernelWriterAssembly(KernelWriter):
     for reg in (vAddr, vOffD, vOff, vT, vTok, vRow, vPkt, vLaneOff, vRectX, vLaneStep, vLane,
                 vGK, vDst0, vSrc0, vQBuf):
       self.vgprPool.checkIn(reg)
+    return module
+
+  def a2aTailCopy(self, kernel, tPB):
+    """PROTOTYPE. Work-groups past the tile grid copy this rank's own block of B
+    into the staging buffer and exit. FusedDrain[31:16] = rows per work-group."""
+    module = Module("a2aTailCopy")
+    if kernel["ProblemType"]["FusedA2A"] != "A2AGemm" or not kernel["UseSubtileImpl"]:
+      return module
+    layout   = fusedA2AKernArgLayout()
+    base     = self.states.fusedA2AKernArgBase
+    ww       = kernel["WavefrontSize"]
+    numWaves = kernel["NumThreads"] // ww
+    bpe      = int(tPB["bpeGR"])
+    U        = 2
+    iterB    = ww * 16 * U
+    ldb      = self.strideRef("B", tPB["tileIdx"])
+    nToken   = self.sizeRef(tPB["tileIdx"])
+    sizeK    = sgpr("SizesSum+%u" % self.states.unrollIdx)
+    skipLbl  = Label(self.labels.getNameInc("a2a_tail_copy_skip"), "")
+    exitLbl  = Label(self.labels.getNameInc("a2a_tail_copy_exit"), "")
+    rowLbl   = Label(self.labels.getNameInc("a2a_tail_copy_row"), "")
+    colLbl   = Label(self.labels.getNameInc("a2a_tail_copy_col"), "")
+
+    co = lambda tag: self.sgprPool.checkOut(1, tag="a2aTail_" + tag, preventOverflow=False)
+    row, rowHi, rws, rank, w, kl, tmp, col = [co(t) for t in
+        ("row", "rowHi", "rows", "rank", "w", "kLocal", "tmp", "col")]
+    src = self.sgprPool.checkOutAligned(2, 2, tag="a2aTail_src", preventOverflow=False)
+    dst = self.sgprPool.checkOutAligned(2, 2, tag="a2aTail_dst", preventOverflow=False)
+    acc = self.sgprPool.checkOutAligned(2, 2, tag="a2aTail_acc", preventOverflow=False)
+    vOff  = self.vgprPool.checkOut(1, tag="a2aTail_off")
+    vData = self.vgprPool.checkOutAligned(4 * U, 2, tag="a2aTail_data")
+    vDiv  = self.vgprPool.checkOutAligned(4, 2, tag="a2aTail_div")
+
+    module.addComment1("A2A prototype: tail work-groups copy the own block")
+    module.add(SMulI32(dst=sgpr(row), src0=sgpr("NumWorkGroups0"), src1=sgpr("NumWorkGroups1"),
+                       comment="tile work-groups"))
+    module.add(SCmpLtU32(src0=sgpr("WorkGroup0"), src1=sgpr(row), comment="a tile work-group?"))
+    module.add(SCBranchSCC1(labelName=skipLbl.getLabelName()))
+    module.add(SSubU32(dst=sgpr(row), src0=sgpr("WorkGroup0"), src1=sgpr(row), comment="tail index"))
+    for d, name in ((rws, "FusedDrain"), (rank, "FusedMyRank"), (w, "FusedW")):
+      module.add(self.argLoader.loadKernArg(d, "KernArgAddress",
+                                            sgprOffset=hex(base + layout[name]), dword=1))
+    module.add(SWaitCnt(kmcnt=0, comment="wait FusedDrain, FusedMyRank, FusedW"))
+    module.add(SLShiftRightB32(dst=sgpr(rws), shiftHex=16, src=sgpr(rws), comment="rows per tail work-group"))
+    module.add(SCmpEQU32(src0=sgpr(rws), src1=0))
+    module.add(SCBranchSCC1(labelName=exitLbl.getLabelName()))
+    module.add(SMulI32(dst=sgpr(row), src0=sgpr(row), src1=sgpr(rws), comment="first row"))
+    module.add(SAddU32(dst=sgpr(rowHi), src0=sgpr(row), src1=sgpr(rws)))
+    module.add(SMinU32(dst=sgpr(rowHi), src0=sgpr(rowHi), src1=nToken, comment="row end"))
+    module.add(VReadfirstlaneB32(dst=sgpr(tmp), src=vgpr("Serial")))
+    module.add(SLShiftRightB32(dst=sgpr(tmp), shiftHex=log2(ww), src=sgpr(tmp), comment="wave index"))
+    module.add(SAddU32(dst=sgpr(row), src0=sgpr(row), src1=sgpr(tmp), comment="this wave's first row"))
+    module.add(SCmpGeU32(src0=sgpr(row), src1=sgpr(rowHi)))
+    module.add(SCBranchSCC1(labelName=exitLbl.getLabelName()))
+    module.add(scalarUInt32DivideAndRemainder(qReg=kl, dReg="SizesSum+%u" % self.states.unrollIdx,
+        divReg=w, rReg=tmp, tmpVgprRes=ContinuousRegister(idx=vDiv, size=4),
+        wavewidth=ww, doRemainder=False, comment="k_local = K / W"))
+    module.add(SMulI32(dst=sgpr(tmp), src0=sgpr(rank), src1=PEER_GROUP_BYTES, comment="own peer group"))
+    module.add(peerLoad(base + layout["peer_0_flagPtr"], SLoadB64, sgpr(dst, 2), tmp, OFF_bufPtr,
+                        "staging buffer"))
+    module.add(SWaitCnt(kmcnt=0, comment="wait staging buffer"))
+    # dst += (row * K + rank * k_local) * bpe
+    module.addModuleAsFlatItems(self.s_mul_u64_u32(sgpr(acc), sgpr(acc + 1), sgpr(row), sizeK,
+                                                   comment="row * K"))
+    module.add(SMulI32(dst=sgpr(tmp), src0=sgpr(rank), src1=sgpr(kl), comment="rank * k_local"))
+    module.add(SAddU32(dst=sgpr(acc), src0=sgpr(acc), src1=sgpr(tmp)))
+    module.add(SAddCU32(dst=sgpr(acc + 1), src0=sgpr(acc + 1), src1=0))
+    module.add(SLShiftLeftB64(dst=sgpr(acc, 2), src=sgpr(acc, 2), shiftHex=log2(bpe)))
+    module.add(SAddU32(dst=sgpr(dst), src0=sgpr(dst), src1=sgpr(acc)))
+    module.add(SAddCU32(dst=sgpr(dst + 1), src0=sgpr(dst + 1), src1=sgpr(acc + 1)))
+    # src = B + (rank * nToken + row) * ldb * bpe
+    module.add(SMulI32(dst=sgpr(tmp), src0=sgpr(rank), src1=nToken, comment="rank * nToken"))
+    module.add(SAddU32(dst=sgpr(tmp), src0=sgpr(tmp), src1=sgpr(row)))
+    module.addModuleAsFlatItems(self.s_mul_u64_u32(sgpr(acc), sgpr(acc + 1), sgpr(tmp), ldb,
+                                                   comment="source row * ldb"))
+    module.add(SLShiftLeftB64(dst=sgpr(acc, 2), src=sgpr(acc, 2), shiftHex=log2(bpe)))
+    module.add(SAddU32(dst=sgpr(src), src0=sgpr("AddressB"), src1=sgpr(acc)))
+    module.add(SAddCU32(dst=sgpr(src + 1), src0=sgpr("AddressB+1"), src1=sgpr(acc + 1)))
+    # per-wave row steps
+    module.add(SLShiftLeftB32(dst=sgpr(kl), shiftHex=log2(bpe), src=sgpr(kl), comment="row bytes"))
+    module.add(SMulI32(dst=sgpr(rank), src0=ldb, src1=numWaves * bpe))
+    module.add(SSubU32(dst=sgpr(rank), src0=sgpr(rank), src1=sgpr(kl), comment="src step to the wave's next row"))
+    module.add(SMulI32(dst=sgpr(w), src0=sizeK, src1=numWaves * bpe))
+    module.add(SSubU32(dst=sgpr(w), src0=sgpr(w), src1=sgpr(kl), comment="dst step to the wave's next row"))
+    module.add(VAndB32(dst=vgpr(vOff), src0=ww - 1, src1=vgpr("Serial"), comment="lane"))
+    module.add(VLShiftLeftB32(dst=vgpr(vOff), shiftHex=4, src=vgpr(vOff), comment="lane * 16 B"))
+    module.add(rowLbl)
+    module.add(SMovB32(dst=sgpr(col), src=0))
+    module.add(colLbl)
+    for u in range(U):
+      module.add(GlobalLoadB128(dst=vgpr(vData + 4 * u, 4), vaddr=vgpr(vOff), saddr=sgpr(src, 2),
+                                modifier=GLOBALModifiers(offset=u * ww * 16)))
+    module.add(SWaitCnt(vlcnt=0))
+    for u in range(U):
+      module.add(GlobalStoreB128(vaddr=vgpr(vOff), src=vgpr(vData + 4 * u, 4), saddr=sgpr(dst, 2),
+                                 modifier=GLOBALModifiers(offset=u * ww * 16, isStore=True)))
+    for a in (src, dst):
+      module.add(SAddU32(dst=sgpr(a), src0=sgpr(a), src1=iterB))
+      module.add(SAddCU32(dst=sgpr(a + 1), src0=sgpr(a + 1), src1=0))
+    module.add(SAddU32(dst=sgpr(col), src0=sgpr(col), src1=iterB))
+    module.add(SCmpLtU32(src0=sgpr(col), src1=sgpr(kl)))
+    module.add(SCBranchSCC1(labelName=colLbl.getLabelName()))
+    for a, step in ((src, rank), (dst, w)):
+      module.add(SAddU32(dst=sgpr(a), src0=sgpr(a), src1=sgpr(step)))
+      module.add(SAddCU32(dst=sgpr(a + 1), src0=sgpr(a + 1), src1=0))
+    module.add(SAddU32(dst=sgpr(row), src0=sgpr(row), src1=numWaves))
+    module.add(SCmpLtU32(src0=sgpr(row), src1=sgpr(rowHi)))
+    module.add(SCBranchSCC1(labelName=rowLbl.getLabelName()))
+    module.add(exitLbl)
+    module.add(SEndpgm(comment="tail work-group"))
+    module.add(skipLbl)
+
+    for r in (row, rowHi, rws, rank, w, kl, tmp, col, src, dst, acc):
+      self.sgprPool.checkIn(r)
+    for r in (vOff, vData, vDiv):
+      self.vgprPool.checkIn(r)
     return module
 
   def a2aExitTally(self, kernel):

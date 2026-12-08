@@ -2270,6 +2270,28 @@ namespace TensileLite
             }
         }
 
+        // PROTOTYPE: TENSILE_A2A_TAIL_WGS extra work-groups copy the rank's own block.
+        uint32_t a2aTailRows = 0;
+        if(problemType.fusedA2A == FusedA2A::A2AGemm
+           && (inputs.fusedA2ADrain & FUSED_A2A_GATHER_KEEP) && !enableCluster
+           && !sizeMapping.isPersistent())
+        {
+            static const char* envStr   = std::getenv("TENSILE_A2A_TAIL_WGS");
+            const size_t       want     = envStr ? std::strtoul(envStr, nullptr, 10) : 0;
+            const size_t       n        = problem.freeSizeB(0);
+            const size_t       rowBytes = problem.boundSize(0) / problem.world()
+                                    * static_cast<size_t>(problem.b().elementBytes());
+            if(want > 0 && n > 0 && rowBytes > 0 && rowBytes % 2048 == 0)
+            {
+                const size_t rows = CeilDivide(n, std::min(want, n));
+                if(rows <= 0xFFFF)
+                {
+                    a2aTailRows = static_cast<uint32_t>(rows);
+                    rv.numWorkGroups.x += CeilDivide(n, rows);
+                }
+            }
+        }
+
         rv.clusterDim = sizeMapping.clusterDim;
 
         // The HIP driver rejects a cluster launch whose grid is not divisible by
@@ -2392,7 +2414,7 @@ namespace TensileLite
                                inputs.fusedA2ACounter,
                                inputs.fusedA2AMyRank,
                                problem.world(),
-                               inputs.fusedA2ADrain,
+                               a2aTailRows ? ((inputs.fusedA2ADrain & ~FUSED_A2A_GATHER_KEEP) | (a2aTailRows << 16)) : inputs.fusedA2ADrain,
                                static_cast<uint32_t>(problem.fusedA2AExtent()),
                                static_cast<uint32_t>(pAMDGPU ? pAMDGPU->computeUnitCount : 0));
         }

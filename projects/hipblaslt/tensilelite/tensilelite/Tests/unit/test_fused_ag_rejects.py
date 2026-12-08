@@ -81,7 +81,9 @@ def test_ag_gemm_rejects(_gp_gfx942, request, assembler, capsys, overrides, msg)
     ({"GlobalSplitU": 2}, "FusedA2A=AGGemm requires GlobalSplitU=1"),
     ({"TileProcessingStrategy": "StreamK", "WorkAssignment": "StaticGrid"},
      "FusedA2A=AGGemm requires TileProcessingStrategy=None"),
-    ({"mi": [16, 16, 32, 1, 1, 9, 8, 2, 2]}, "FusedA2A=AGGemm requires MacroTile0/1 in {128, 256}"),
+    ({"mi": [16, 16, 32, 1, 1, 2, 8, 2, 2]}, "FusedA2A=AGGemm requires MacroTile0 in {128, 256, 288}"),
+    ({"mi": [16, 16, 32, 1, 1, 10, 8, 2, 2]}, "FusedA2A=AGGemm requires MacroTile0 in {128, 256, 288}"),
+    ({"mi": [16, 16, 32, 1, 1, 8, 9, 2, 2]}, "FusedA2A=AGGemm requires MacroTile0 in {128, 256, 288} and MacroTile1 in {128, 256}"),
 ])
 def test_ag_gemm_shares_the_fused_gates(_gp_gfx942, request, assembler, capsys, overrides, msg):
     sol, out = _derive_ag(request, assembler, capsys, **overrides)
@@ -120,7 +122,7 @@ def test_ag_gemm_problem_type_predicates():
 _AG_CONFIG = {
     "OperationType": "GEMM", "DataType": "b", "DestDataType": "b", "ComputeDataType": "s",
     "HighPrecisionAccumulate": True, "TransposeA": True, "TransposeB": False,
-    "UseBeta": False, "Batched": True, "FusedA2A": "AGGemm",
+    "UseBeta": True, "Batched": True, "FusedA2A": "AGGemm",
 }
 
 
@@ -156,3 +158,26 @@ def test_ag_gemm_requires_world():
     with pytest.raises(RuntimeError, match="must set 'world'"):
         _sizes({"sizes": [4608, 16384, 1, 8192]})
 
+
+# ---------------------------------------------------------------------------
+# MacroTile0 288.
+# ---------------------------------------------------------------------------
+def _compound(sol):
+    return C.ProblemPredicate.CompoundPredicates(
+        dict(sol._state), C.ProblemType.FromOriginalState(sol["ProblemType"]))
+
+
+@pytest.mark.parametrize("cluster", [[1, 1], [2, 2], [4, 2], [2, 4]])
+def test_ag_gemm_mt288_is_accepted(_gp_gfx942, request, assembler, capsys, cluster):
+    sol, out = _derive_ag(request, assembler, capsys, ClusterDim=cluster,
+                          mi=[16, 16, 32, 1, 1, 9, 8, 2, 2])
+    assert sol.get("Valid") is True, f"expected accept, rejected with: {out!r}"
+    assert (sol["MacroTile0"], sol["MacroTile1"]) == (288, 256)
+    assert [p.value for p in _compound(sol) if p.tag == "AGGemmShape"] == [[288, 256, *cluster, 16, 16]]
+
+
+@pytest.mark.parametrize("mode", ["GemmA2A", "A2AGemm"])
+def test_mt288_stays_rejected_for_the_other_fused_modes(_gp_gfx942, request, assembler, capsys, mode):
+    sol, out = _derive_ag(request, assembler, capsys, mode=mode, mi=[16, 16, 32, 1, 1, 9, 8, 2, 2])
+    assert sol.get("Valid") is False
+    assert "FusedA2A=%s requires MacroTile0/1 in {128, 256}" % mode in out

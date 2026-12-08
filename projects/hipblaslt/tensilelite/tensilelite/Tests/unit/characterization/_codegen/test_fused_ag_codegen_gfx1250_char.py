@@ -153,7 +153,7 @@ def _check_exit(base, src):
         f"{where}: done poll and clear")
 
 
-@pytest.mark.parametrize("group", [0])
+@pytest.mark.parametrize("group", [0, 2])
 def test_fused_ag_gfx1250_codegen(group):
     for base, src, _err in _emit(group, None):
         assert_assembles(src, base)
@@ -163,7 +163,7 @@ def test_fused_ag_gfx1250_codegen(group):
 
 
 @pytest.mark.parametrize("cluster_dim", [(2, 2), (2, 4)])
-@pytest.mark.parametrize("group", [1])
+@pytest.mark.parametrize("group", [1, 3])
 def test_fused_ag_gfx1250_cluster_codegen(group, cluster_dim):
     for base, src, _err in _emit(group, cluster_dim):
         assert_assembles(src, base)

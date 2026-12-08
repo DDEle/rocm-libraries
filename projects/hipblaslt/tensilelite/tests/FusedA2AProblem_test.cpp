@@ -277,7 +277,9 @@ TEST(FusedA2AClientProblemFactory, InvalidWorldOrExtentThrows)
                                           {true, {2}, {0}},
                                           {true, {2}, {3073}},
                                           {true, {2}, {4096}},
-                                          {false, {2}, {}}})
+                                          {false, {2}, {2048}},
+                                          {false, {0}, {}},
+                                          {false, {FUSED_A2A_MAX_RANKS + 1}, {}}})
     {
         auto args = factoryArgs(c.fused, c.worlds.size());
         setOption(args, "world", c.worlds);
@@ -292,6 +294,19 @@ TEST(FusedA2AClientProblemFactory, NonFusedKeepsDefaultWorld)
     Client::ClientProblemFactory factory(factoryArgs(false, 1));
     ASSERT_EQ(factory.problems().size(), 1u);
     EXPECT_EQ(gemmAt(factory, 0).world(), 1u);
+}
+
+TEST(FusedA2AClientProblemFactory, NonFusedAcceptsWorld)
+{
+    auto const plain = gemmAt(Client::ClientProblemFactory(factoryArgs(false, 1)), 0);
+    auto       args  = factoryArgs(false, 1);
+    setOption(args, "world", std::vector<int>{2});
+    Client::ClientProblemFactory factory(args);
+    auto const&                  p = gemmAt(factory, 0);
+    EXPECT_EQ(p.world(), 2u);
+    EXPECT_EQ(p.fusedA2A(), FusedA2A::Disabled);
+    EXPECT_EQ(p.fusedA2AExtent(), plain.fusedA2AExtent());
+    EXPECT_EQ(p.b().sizes(), plain.b().sizes());
 }
 
 namespace
@@ -638,6 +653,16 @@ TEST(AGGemmShape, Conditions)
         {{256, 256, 2, 1, 16, 16}, agProblem(4608, 3 * 2048 + 1024, 4), true, "Ck 1"},
         {ag256, agProblem(4608 + 256, 16384, 4), false, "M not in cluster tiles"},
         {{256, 256, 1, 2, 16, 16}, agProblem(4608 + 256, 16384, 4), true, "Cs 1"},
+        {{288, 256, 1, 2, 16, 16}, agProblem(4608, 16384, 4), true, "MT0 288, Cs 1, M 4608"},
+        {{288, 256, 2, 2, 16, 16}, agProblem(4608, 16384, 4), true, "MT0 288, Cs 2, M 4608"},
+        {{288, 256, 4, 2, 16, 16}, agProblem(4608, 16384, 4), true, "MT0 288, Cs 4, M 4608"},
+        {{288, 256, 1, 2, 16, 16}, agProblem(3072, 16384, 4), false, "MT0 288, Cs 1, M 3072"},
+        {{288, 256, 2, 2, 16, 16}, agProblem(3072, 16384, 4), false, "MT0 288, Cs 2, M 3072"},
+        {{288, 256, 4, 2, 16, 16}, agProblem(3072, 16384, 4), false, "MT0 288, Cs 4, M 3072"},
+        {{288, 256, 1, 2, 16, 16}, agProblem(864, 16384, 4), true, "MT0 288, Cs 1, M 864"},
+        {{288, 256, 2, 2, 16, 16}, agProblem(864, 16384, 4), false, "MT0 288, Cs 2, M 864"},
+        {{288, 256, 4, 2, 16, 16}, agProblem(864, 16384, 4), false, "MT0 288, Cs 4, M 864"},
+        {{256, 256, 4, 2, 16, 16}, agProblem(4608, 16384, 4), false, "MT0 256, Cs 4, M 4608"},
         {ag256, agProblem(4608, 0, 4), false, "no band"},
         {ag256, agProblem(4608, 32 * 2048, 4), true, "32 bands"},
         {ag256, agProblem(4608, 33 * 2048, 4), false, "33 bands"},

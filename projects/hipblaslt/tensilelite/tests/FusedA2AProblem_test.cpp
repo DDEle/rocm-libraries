@@ -446,6 +446,104 @@ TEST(FusedA2AClientProblemFactory, GemmRSExtentDefaultsToM)
     EXPECT_EQ(gemmAt(factory, 0).fusedA2AExtent(), 3072);
 }
 
+// factoryArgs uses problem-size {3072, 512, 1, 2048}, so N is 512 and K is 2048.
+TEST(FusedA2AClientProblemFactory, AGGemmRejectsExtentOtherThanNAndIndivisibleN)
+{
+    for(auto const& c : std::vector<std::pair<int, int>>{{2, 2048}, {2, 0}, {2, 1024}, {3, 512}})
+    {
+        auto args = factoryArgs(true, 1);
+        setOption(args, "fused-a2a", FusedA2A::AGGemm);
+        setOption(args, "world", std::vector<int>{c.first});
+        setOption(args, "fused-a2a-extent", std::vector<int>{c.second});
+        EXPECT_THROW(Client::ClientProblemFactory{args}, std::invalid_argument)
+            << c.first << " " << c.second;
+    }
+}
+
+TEST(FusedA2AClientProblemFactory, AGGemmExtentDefaultsToN)
+{
+    auto args = factoryArgs(true, 1);
+    setOption(args, "fused-a2a", FusedA2A::AGGemm);
+    setOption(args, "world", std::vector<int>{2});
+    Client::ClientProblemFactory factory(args);
+    ASSERT_EQ(factory.problems().size(), 1u);
+    EXPECT_EQ(gemmAt(factory, 0).fusedA2AExtent(), 512);
+}
+
+TEST(FusedA2AClientProblemFactory, AGGemmBHoldsOwnTokensAndGatherBufferAllOfThem)
+{
+    Client::ClientProblemFactory plain(factoryArgs(false, 1));
+    auto const                   fullB = gemmAt(plain, 0).b().sizes();
+    for(int world : {1, 4})
+    {
+        auto args = factoryArgs(true, 1);
+        setOption(args, "fused-a2a", FusedA2A::AGGemm);
+        setOption(args, "world", std::vector<int>{world});
+        Client::ClientProblemFactory factory(args);
+        auto const&                  p = gemmAt(factory, 0);
+
+        auto expectB = fullB;
+        for(auto& size : expectB)
+            if(size == 512)
+                size = 512 / world;
+        EXPECT_EQ(p.b().sizes(), expectB) << world;
+
+        size_t const segN = 512 / world;
+        auto const&  g    = p.tensors()[ContractionProblemGemm::TENSOR::A2A_BUF];
+        EXPECT_EQ(g.dataType(), p.b().dataType());
+        EXPECT_EQ(g.sizes(), (std::vector<size_t>{2048, segN, size_t(world)})) << world;
+        EXPECT_EQ(g.strides(), (std::vector<size_t>{1, 2048, 2048 * segN})) << world;
+    }
+}
+
+TEST(FusedA2AClientProblemFactory, AGGemmSolutionCheckRejectsMoreThanOneRank)
+{
+    ContractionSolution solution;
+    solution.sizeMapping.macroTile.y = 128;
+    AMDGPU gpu;
+    for(int world : {2, 4})
+    {
+        auto args = factoryArgs(true, 1);
+        setOption(args, "fused-a2a", FusedA2A::AGGemm);
+        setOption(args, "world", std::vector<int>{world});
+        Client::ClientProblemFactory factory(args);
+        try
+        {
+            Client::checkFusedA2ASolution(
+                *factory.problems().at(0), solution, gpu, static_cast<size_t>(world));
+            FAIL() << "no throw at world " << world;
+        }
+        catch(std::runtime_error const& e)
+        {
+            EXPECT_NE(std::string(e.what()).find("only world 1"), std::string::npos) << e.what();
+        }
+    }
+}
+
+TEST(FusedA2AClientProblemFactory, AGGemmSolutionCheckAcceptsOneRank)
+{
+    ContractionSolution solution;
+    solution.sizeMapping.macroTile.y = 128;
+    AMDGPU              gpu;
+    auto                args = factoryArgs(true, 1);
+    setOption(args, "fused-a2a", FusedA2A::AGGemm);
+    setOption(args, "world", std::vector<int>{1});
+    Client::ClientProblemFactory factory(args);
+    EXPECT_NO_THROW(Client::checkFusedA2ASolution(*factory.problems().at(0), solution, gpu, 1));
+}
+
+TEST(FusedA2AClientProblemFactory, AGGemmKeepsPaddedBStrides)
+{
+    auto args = factoryArgs(true, 1);
+    setOption(args, "fused-a2a", FusedA2A::AGGemm);
+    setOption(args, "world", std::vector<int>{4});
+    setOption(args, "b-strides", std::vector<std::vector<size_t>>{{1, 4096, 4096 * 512}});
+    Client::ClientProblemFactory factory(args);
+    auto const&                  b = gemmAt(factory, 0).b();
+    EXPECT_EQ(b.sizes(), (std::vector<size_t>{2048, 128, 1}));
+    EXPECT_EQ(b.strides(), (std::vector<size_t>{1, 4096, 4096 * 512}));
+}
+
 namespace
 {
     using Predicates::Contraction::GemmRSShape;

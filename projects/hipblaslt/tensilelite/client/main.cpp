@@ -245,7 +245,7 @@ namespace TensileLite
                 ("mx-b-type",                po::value<rocisa::DataType>()->default_value(rocisa::DataType::E8), "type of mx datatype input matrix B")
                 ("swizzle-tensor-a",         po::value<bool>()->default_value(false), "Swizzle input tensor A.")
                 ("swizzle-tensor-b",         po::value<bool>()->default_value(false), "Swizzle input tensor B.")
-                ("fused-a2a",                po::value<FusedA2A>()->default_value(FusedA2A::Disabled), "Fused A2A mode: Disabled, GemmA2A (all-to-all PUSH from the GEMM epilogue), A2AGemm (B's K shards gathered from the peers into a2aBuf one shard at a time) or GemmRS (reduce-scatter of D along N: each rank's token segment gets every rank's partial D).")
+                ("fused-a2a",                po::value<FusedA2A>()->default_value(FusedA2A::Disabled), "Fused A2A mode: Disabled, GemmA2A (all-to-all PUSH from the GEMM epilogue), A2AGemm (B's K shards gathered from the peers into a2aBuf one shard at a time), GemmRS (reduce-scatter of D along N: each rank's token segment gets every rank's partial D) or AGGemm (all-gather of B along N: each rank holds N/W tokens; world 1 only).")
                 ("split-devices",          po::value<int>()->default_value(1), "Split each problem across N consecutive devices (device-idx .. device-idx+N-1), one stream each, and run the slices concurrently. Devices 0..N-2 get size/N, the last device gets the rest; that share is rounded up so each device's D slice starts on a multiple of 256 bytes when the last device then has at most 1% less work, else it is not rounded and a hint says how to pad. --split-dim M: A is split, B replicated. --split-dim N: B is split, A replicated. Each device writes its slice into its own full-size D at the slice's final offset (nothing goes to a peer); the slices are read back and validated after the timed run. Reported time is the slowest device; reported GFlops are for the full problem. Needs the all-solutions run (no --best-solution). For partitioned GPUs (e.g. NPS2: N=2). 1 = off.")
                 ("split-dim",              po::value<std::string>()->default_value("M"), "Dimension --split-devices splits: M or N.")
                 ("split-align",            po::value<std::string>()->default_value("auto"), "With --split-devices, how the share of the split dimension is rounded so each device's slice of the split operand, C and D starts on a multiple of 256 bytes, the same rule as hipBLASLt PartitionedGemm: auto = round up when the balance changes by at most 1%; off = always size/N (to measure the misaligned case); force = always round up, as long as the last device keeps work.")
@@ -313,7 +313,7 @@ namespace TensileLite
 
                 ("device-idx",               po::value<int>()->default_value(0), "Device index")
                 ("world",                    po::value<std::vector<int>>()->default_value(std::vector<int>()), "Fused GEMM+A2A: device count of each problem, one value per problem-size.")
-                ("fused-a2a-extent",         po::value<std::vector<int>>()->default_value(std::vector<int>()), "Fused GEMM+A2A: extent that goes all-to-all, one value per problem-size: leading feature (M) count for GemmA2A, reduction (K) count for A2AGemm (defaults to K), M for GemmRS (defaults to M).")
+                ("fused-a2a-extent",         po::value<std::vector<int>>()->default_value(std::vector<int>()), "Fused GEMM+A2A: extent that goes all-to-all, one value per problem-size: leading feature (M) count for GemmA2A, reduction (K) count for A2AGemm (defaults to K), M for GemmRS (defaults to M), token (N) count for AGGemm (defaults to N).")
                 ("world-filter",             po::value<std::vector<int>>()->default_value(std::vector<int>()), "Fused GEMM+A2A: run only the problems whose world is listed; empty runs all.")
                 ("fused-a2a-drain-recv",     po::value<int>()->default_value(1), "Runtime drainRecv flag passed to the fused kernel (1=on): the kernel exits only once this card's recv buffer is complete.")
                 ("fused-a2a-drain-send",     po::value<int>()->default_value(1), "Runtime drainSend flag passed to the fused kernel (1=on): the kernel exits only once this card's engines have finished reading D[0:AM), so D can be reused on stream order alone. Independent of --fused-a2a-drain-recv.")
@@ -851,10 +851,11 @@ namespace TensileLite
                 throw std::runtime_error("[fused-a2a] --use-user-args is not supported.");
             if(!args["library-update-file"].as<std::string>().empty())
                 throw std::runtime_error("[fused-a2a] --library-update-file is not supported.");
-            if(args["fused-a2a"].as<FusedA2A>() == FusedA2A::A2AGemm
+            if((args["fused-a2a"].as<FusedA2A>() == FusedA2A::A2AGemm
+                || args["fused-a2a"].as<FusedA2A>() == FusedA2A::AGGemm)
                && args["batch-mode"].as<int>() != 0)
                 throw std::runtime_error(
-                    "[fused-a2a] A2AGemm supports only --batch-mode=0 (strided).");
+                    "[fused-a2a] A2AGemm and AGGemm support only --batch-mode=0 (strided).");
             if(args["rotating-buffer-size"].as<int32_t>() > 0
                && args["rotating-buffer-mode"].as<int32_t>() == 1)
                 throw std::runtime_error(
@@ -1061,8 +1062,9 @@ int main(int argc, const char* argv[])
     {
         ScopedTimer timer("hip_initialization");
         hardware     = GetHardware(args);
-        const bool fusedA2ADirect = fusedMode != FusedA2A::GemmRS
-                                    && hardware->archName().find("gfx1250") != std::string::npos;
+        const bool fusedA2ADirect
+            = (fusedMode == FusedA2A::GemmA2A || fusedMode == FusedA2A::A2AGemm)
+              && hardware->archName().find("gfx1250") != std::string::npos;
         size_t world = 1;
         for(int i : problemIdxs)
             world = std::max<size_t>(world, problems[i]->world());

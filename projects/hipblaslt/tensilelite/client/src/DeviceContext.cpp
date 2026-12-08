@@ -194,6 +194,9 @@ namespace TensileLite
             auto const* gemm = dynamic_cast<ContractionProblemGemm const*>(&problem);
             if(gemm == nullptr || gemm->fusedA2A() == FusedA2A::Disabled)
                 return;
+            if(gemm->fusedA2A() == FusedA2A::AGGemm && (world > 1 || gemm->world() > 1))
+                throw std::runtime_error(concatenate(
+                    "[fused-a2a] AGGemm supports only world 1; got ", gemm->world(), "."));
             const size_t macroTileN = solution.sizeMapping.macroTile.y;
             const size_t tokenTiles = (gemm->freeSizeB(0) + macroTileN - 1) / macroTileN;
             const size_t counterBytes

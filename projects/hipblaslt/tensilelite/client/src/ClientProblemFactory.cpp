@@ -153,9 +153,13 @@ namespace TensileLite
             if(m_fusedA2A != FusedA2A::Disabled)
             {
                 if(m_fusedA2A != FusedA2A::GemmA2A && m_fusedA2AExtents.empty())
+                {
+                    size_t const extentIdx = m_fusedA2A == FusedA2A::A2AGemm ? 3
+                                             : m_fusedA2A == FusedA2A::AGGemm ? 1
+                                                                              : 0;
                     for(auto const& sizes : m_problemSizes)
-                        m_fusedA2AExtents.push_back(
-                            static_cast<int>(sizes.at(m_fusedA2A == FusedA2A::A2AGemm ? 3 : 0)));
+                        m_fusedA2AExtents.push_back(static_cast<int>(sizes.at(extentIdx)));
+                }
 
                 if(m_worlds.size() != m_problemSizes.size()
                    || m_fusedA2AExtents.size() != m_problemSizes.size())
@@ -771,21 +775,27 @@ namespace TensileLite
                                                         rv.back().boundSize(0),
                                                         " is not a multiple of world=",
                                                         m_worlds[i]));
-                                    if(m_fusedA2A == FusedA2A::GemmRS)
+                                    if(m_fusedA2A == FusedA2A::GemmRS
+                                       || m_fusedA2A == FusedA2A::AGGemm)
                                     {
-                                        if(static_cast<size_t>(m_fusedA2AExtents[i])
-                                           != rv.back().freeSizeA(0))
+                                        const bool   gemmRS = m_fusedA2A == FusedA2A::GemmRS;
+                                        const size_t required = gemmRS ? rv.back().freeSizeA(0)
+                                                                       : rv.back().freeSizeB(0);
+                                        if(static_cast<size_t>(m_fusedA2AExtents[i]) != required)
                                             throw std::invalid_argument(
                                                 concatenate("fused-a2a-extent=",
                                                             m_fusedA2AExtents[i],
-                                                            " must equal M=",
-                                                            rv.back().freeSizeA(0)));
+                                                            gemmRS ? " must equal M="
+                                                                   : " must equal N=",
+                                                            required));
                                         if(rv.back().freeSizeB(0) % m_worlds[i] != 0)
                                             throw std::invalid_argument(
                                                 concatenate("N=",
                                                             rv.back().freeSizeB(0),
                                                             " is not a multiple of world=",
                                                             m_worlds[i]));
+                                        if(!gemmRS)
+                                            rv.back().setAGGemmOwnB();
                                     }
                                     rv.back().setA2ABuf();
                                 }

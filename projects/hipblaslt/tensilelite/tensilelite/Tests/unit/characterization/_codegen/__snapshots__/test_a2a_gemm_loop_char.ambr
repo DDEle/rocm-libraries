@@ -327,3 +327,75 @@
     }),
   ])
 # ---
+# name: test_a2a_gemm_gfx950_golden[8]
+  list([
+    dict({
+      'basename': 'Cijk_Alik_Bljk_BBS_BH_A2AGemm_UserArgs_MT128x256QfSWS8-ynyM1LovaMwkTW_uey4nzD3j8kdsPHRV3RTY=',
+      'err': 0,
+    }),
+    dict({
+      'basename': 'Cijk_Alik_Bljk_BBS_BH_A2AGemm_UserArgs_MT128x256YvCZUMOBHbVjeB_vo91V2e7eX05apVmxcA3o9CXvZMk=',
+      'err': 0,
+    }),
+    dict({
+      'basename': 'Cijk_Alik_Bljk_BBS_BH_A2AGemm_UserArgs_MT128x256atQaW6qM9chtfWGhNivbNGDXNkekYTr2tv-GSzIf5Zo=',
+      'err': 0,
+    }),
+    dict({
+      'basename': 'Cijk_Alik_Bljk_BBS_BH_A2AGemm_UserArgs_MT128x256yIkGm8AmUVdqMoLtCoKO-4nHftx--Fy1pkK91S1D9uE=',
+      'err': 0,
+    }),
+    dict({
+      'basename': 'Cijk_Alik_Bljk_BBS_BH_A2AGemm_UserArgs_MT256x1282zenaXULV7JNAnvEJ1HbTeqZLF5nFex-YZXahnl0IT0=',
+      'err': 0,
+    }),
+    dict({
+      'basename': 'Cijk_Alik_Bljk_BBS_BH_A2AGemm_UserArgs_MT256x128SPcu6yi3Uo8fUB9UepVraij5KOLgk7z6I6qd_Cz1RXQ=',
+      'err': 0,
+    }),
+    dict({
+      'basename': 'Cijk_Alik_Bljk_BBS_BH_A2AGemm_UserArgs_MT256x128XqGV_poW33B3zP53TOR5XSD8qjW3X55X14t6S67bNv8=',
+      'err': 0,
+    }),
+    dict({
+      'basename': 'Cijk_Alik_Bljk_BBS_BH_A2AGemm_UserArgs_MT256x128c_EdNaSRSvntvJFsNsUL8377-UtFHScO6anKOBx29CU=',
+      'err': 0,
+    }),
+    dict({
+      'basename': 'Cijk_Alik_Bljk_BBS_BH_A2AGemm_UserArgs_MT256x128dwhq2AVsJRnXdaRBStYVYjZmiNU5mdM4z-HYRG8uWQA=',
+      'err': 0,
+    }),
+    dict({
+      'basename': 'Cijk_Alik_Bljk_BBS_BH_A2AGemm_UserArgs_MT256x128fuxqfJvF9ReHT_eqzWJPMNQJtdJ1DLP2WZjN6Ao5raU=',
+      'err': 0,
+    }),
+    dict({
+      'basename': 'Cijk_Alik_Bljk_BBS_BH_A2AGemm_UserArgs_MT256x128jiOaB0C_RusW8rQoTYHtr6BWxJ2gD3_iMbv0FlkywTM=',
+      'err': 0,
+    }),
+    dict({
+      'basename': 'Cijk_Alik_Bljk_BBS_BH_A2AGemm_UserArgs_MT256x128svBrIWDNXWF3ffP3b8A4W0nOWHe2Hk99weNnmBtuBKo=',
+      'err': 0,
+    }),
+  ])
+# ---
+# name: test_a2a_gemm_gfx950_golden[9]
+  list([
+    dict({
+      'basename': 'Cijk_Alik_Bljk_BBS_BH_A2AGemm_UserArgs_MT128x256-fi8oAMNyjy835q3SWfETy_M63mL8guGQY9IHguHJ3k=',
+      'err': 0,
+    }),
+    dict({
+      'basename': 'Cijk_Alik_Bljk_BBS_BH_A2AGemm_UserArgs_MT128x256hlUqvubmsbrXIKUsabda6-gvnWwHg4jNDGrVZjjM3Hw=',
+      'err': 0,
+    }),
+    dict({
+      'basename': 'Cijk_Alik_Bljk_BBS_BH_A2AGemm_UserArgs_MT256x128HsrsCZwTL_V1BZGiGgzNS65stwRYY6PlrSaKJc1fSVo=',
+      'err': 0,
+    }),
+    dict({
+      'basename': 'Cijk_Alik_Bljk_BBS_BH_A2AGemm_UserArgs_MT256x128Pee3zpt27pkqiqWRi8FwcZVLI-uE4YFRyGiYar4SvV4=',
+      'err': 0,
+    }),
+  ])
+# ---

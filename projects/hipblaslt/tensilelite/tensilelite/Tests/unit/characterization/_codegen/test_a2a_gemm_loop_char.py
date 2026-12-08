@@ -8,18 +8,20 @@ prefetch stage after the first, one after the unrolled loop and one at the first
 loop copy's exit under ExpandPointerSwap or UnrollLoopSwapGlobalReadOrder, their
 step-backs and branch targets, the A2ASubRounds-dependent round count, flag-slot
 and sub-round instructions, no tail loop and no StaggerU wrap iteration, that the
-segment switches touch no VGPR but lane 0 of Serial under EXEC=1 and restore it,
+segment switches touch no VGPR but lane 0 of Serial under EXEC=1, which they
+restore, and B's global read offsets, each of which every switch moves before
+narrowing EXEC, and
 no LDS or barrier, that the drain-send wait runs right before s_endpgm, that no
 instruction reads an SGPR written by v_readfirstlane or v_readlane fewer wait
 states later than gfx950 requires, and that the result assembles for gfx950. UseSubtileImpl kernels switch before the PGR=2
-batch-1 skip and after the loop exit label, never inside the loop body, leave
-the fixed Srd+2 window alone, and count the work-group out after the loop. The
+batch-1 skip and after the loop exit label, never inside the loop body, touch
+no read limit but B's fixed Srd+2 window, and count the work-group out after the loop. The
 enqueuer's lanes stop at the group start, and a2aBatchSpan, run on a grid of
 shapes, leaves the batch, the group's first block and the first gathered segment
 in the A2A registers. The enqueuer's group seed and group loop head, run on a grid
 of batches, visit each queue's peer groups in order, and the own-block pass's
-visit its one group. The gathered buffer is addressed by source rank on both the
-enqueue and the segment switch, and the grid's last work-group waits for the
+visit its one group. The staging buffer is addressed by source rank along K, rows K
+apart, on both the enqueue and the segment switch, and the grid's last work-group waits for the
 own-block copies before it clears the flags.
 """
 
@@ -55,7 +57,7 @@ _ULSGRO = re.compile(r"\.amdhsa_kernel \S*_ULSGRO(\d+)_")
 _USI = re.compile(r"\.amdhsa_kernel \S*_USI(\d+)_")
 _DEPTHU = re.compile(r"\.amdhsa_kernel \S*_MT\d+x\d+x(\d+)_")
 _PEER_GROUPS = re.compile(r"\.amdhsa_kernel \S*_AAPG(\d+)_")
-_GROUPS = [0, 1, 2, 3, 4, 5, 6, 7]
+_GROUPS = list(range(10))
 _LIMIT = 24
 
 _A2A_GEMM_MARKERS = (
@@ -94,11 +96,14 @@ def _switches(src):
                       src, re.M | re.S)
 
 
-# The only VGPR accesses a segment switch may make: lane 0 of Serial carries the flag poll.
+# The only VGPR accesses a segment switch may make: lane 0 of Serial carries the flag poll,
+# and B's global read offsets move to rows K apart.
 _SERIAL_LANE0 = re.compile(
     r"^(?:v_readfirstlane_b32 s\d+, v\[vgprSerial\]"
     r"|v_mov_b32 v\[vgprSerial\], s\d+"
     r"|global_load_dword v\[vgprSerial\], v\[vgprSerial\], s\[sgprFusedCounterPtr:sgprFusedCounterPtr\+1\] .*\bsc0 sc1\b)")
+_B_GRO_MOVE = re.compile(r"^(?:v_mad_u32_u24 (\S+), (?:v\d+|v\[vgprA2ARowB\]), s\d+, \1 +// B GR offset|v_add_u32 (\S+), s\d+, \2$)")
+_B_LOAD = re.compile(r"^buffer_load\w* (?:\S+, )?(\S+), s\[sgprSrdB:sgprSrdB\+3\], (\S+) ", re.M)
 
 # SALU op -> (result, SCC) from (operands, SCC).
 _SALU = {
@@ -203,10 +208,10 @@ def _group_sizes(n, W, cap=0):
 def _peer_group_kernels():
     """(A2APeerGroups, basename, source) of one A2ASubRounds 1 kernel per A2APeerGroups value."""
     [(base, src, _err)] = emit_kernels_from_config(_CONFIG, limit=1, arch=_ARCH,
-                                                   size_group_index=_GROUPS[-2])
+                                                   size_group_index=6)
     kernels = [(0, base, src)]
     for base, src, _err in emit_kernels_from_config(_CONFIG, limit=_LIMIT, arch=_ARCH,
-                                                    size_group_index=_GROUPS[-1]):
+                                                    size_group_index=7):
         if _SUB_ROUNDS.search(src).group(1) == "1":
             kernels.append((int(_PEER_GROUPS.search(src).group(1)), base, src))
     kernels.sort(key=lambda kernel: kernel[0])
@@ -247,10 +252,22 @@ def test_a2a_gemm_gfx950_emits_assembly(group):
         switches = _switches(src)
         assert len(switches) == max(pgr - 1, 0) + 1 + eps + ulsgro, \
             f"Kernel {base!r}: {len(switches)} segment switches, PGR={pgr} EPS={eps} ULSGRO={ulsgro}"
+        loads = _B_LOAD.findall(src)
+        bOffsets = {v for v, _ in loads}
+        bSoffsets = {s for _, s in loads if s != "0"}
         for switch in switches:
             touched = [line for line in switch.splitlines()
-                       if re.match(r"(v_|ds_|buffer_|global_|s_barrier)", line) and not _SERIAL_LANE0.match(line)]
+                       if re.match(r"(v_|ds_|buffer_|global_|s_barrier)", line)
+                       and not _SERIAL_LANE0.match(line) and not _B_GRO_MOVE.match(line)]
             assert not touched, f"Kernel {base!r}: segment switch emits {touched}"
+            moved = set(re.findall(r"^v_mad_u32_u24 (\S+), (?:v\d+|v\[vgprA2ARowB\]), s\d+, \1 +// B GR offset", switch, re.M))
+            assert loads and moved == bOffsets, \
+                f"Kernel {base!r}: segment switch moves {sorted(moved)}, B reads from {sorted(bOffsets)}"
+            assert not re.search(r"^s_mov_b64 exec, 1\b.*^v_mad_u32_u24 \S+, (?:v\d+|v\[vgprA2ARowB\]), s\d+, \S+ +// B GR offset",
+                                 switch, re.M | re.S), f"Kernel {base!r}: B GR offsets moved under EXEC=1"
+            movedS = set(re.findall(r"^s_add_u32 (\S+), \1, s\d+ +// B GR offset", switch, re.M))
+            assert movedS == bSoffsets, \
+                f"Kernel {base!r}: segment switch moves {sorted(movedS)}, B reads at {sorted(bSoffsets)}"
             save = re.search(r"^s_mov_b64 exec, 1\b.*\n^v_readfirstlane_b32 (s\d+), v\[vgprSerial\]", switch, re.M)
             assert save and switch.index(save.group(0)) < switch.index("v_mov_b32 v[vgprSerial]"), \
                 f"Kernel {base!r}: segment switch writes Serial before narrowing EXEC to lane 0"
@@ -263,7 +280,7 @@ def test_a2a_gemm_gfx950_emits_assembly(group):
                                     r"// one DepthU back$", switch, re.M)) for switch in switches]
             assert backs == [0] * (pgr == 2) + [2 * (pgr >= 1)], \
                 f"Kernel {base!r}: DepthU step-backs per switch {backs}, PGR={pgr}"
-            assert not any(re.search(r"s\[sgpr(?:Srd[AB]\+2|ShadowLimit[AB]|GlobalReadIncs[AB])", switch)
+            assert not any(re.search(r"s\[sgpr(?:SrdA\+2|ShadowLimit[AB]|GlobalReadIncs[AB])", switch)
                            for switch in switches), f"Kernel {base!r}: segment switch restores a read limit"
             exitLabel = "SkipToNGLL" if pgr == 2 else "SkipToNLL"
             assert re.search(rf"^label_{exitLabel}:\n^s_cmp_eq_u32 s\[sgprA2AShardCounter\], 1 +// last segment\?$",
@@ -295,12 +312,17 @@ def test_a2a_gemm_gfx950_emits_assembly(group):
         bounds = set(re.findall(r"^v_cmp_le_i32 vcc, (\S+), v\d+ +// inside the group\?$", src, re.M))
         assert rows and bounds == rows, \
             f"Kernel {base!r}: lanes bounded by {bounds}, not the group starts {rows}"
-        for what in ("s", "myRank"):
-            assert len(re.findall(rf"^s_mul_i32 \S+, \S+, \S+ +// gathered segment {what} \* nToken$",
-                                  src, re.M)) == 1, f"Kernel {base!r}: no single {what}-indexed COPY destination"
+        assert len(re.findall(r"^s_mul_i32 \S+, \S+, s\[sgprStrideB1J\] +// destination column = source rank \* k_local$",
+                              src, re.M)) == 2, f"Kernel {base!r}: not one s- and one myRank-indexed COPY destination"
+        dstRows = re.findall(r"^v_mul_lo_u32 \S+, \S+, s\[sgprSizesSum\+0\] +// token row \* K lo$", src, re.M)
+        srcRows = re.findall(r"^v_mul_lo_u32 \S+, \S+, \S+ +// token row \* ldb lo$", src, re.M)
+        assert dstRows and len(dstRows) == len(srcRows), f"Kernel {base!r}: COPY destination rows not K apart"
         for switch in switches:
-            assert re.search(r"^s_mul_i32 \S+, s\[sgprA2AFeatIdx\], \S+ +// shard index \* B row stride$",
-                             switch, re.M), f"Kernel {base!r}: segment switch does not shift B by the source rank"
+            assert re.search(r"^s_mov_b32 \S+, s\[sgprA2AKLocal\] +// elements per B shard$", switch, re.M), \
+                f"Kernel {base!r}: segment switch does not shift B along K by the source rank"
+            assert re.search(r"^s_cmp_eq_u32 s\[sgprA2AShardCounter\], \S+ +// leaving the local segment\?\n"
+                             r"^s_cselect_b32 (s\d+), \1, 0\b", switch, re.M), \
+                f"Kernel {base!r}: segment switch moves B's offsets on every switch"
         assert src.count("label_a2a_own_copy_spin:") == 1 and \
             src.index("label_a2a_own_copy_spin:") < src.index("// flag = 0 (system scope)"), \
             f"Kernel {base!r}: the own-block copy wait does not precede the flag clear"

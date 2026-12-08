@@ -309,6 +309,54 @@ BenchmarkProblems:
           - Exact: {sizes: [3072, 300, 1, 4096], world: 8}
           # One batch of 128 blocks; 1 group: three passes.
           - Exact: {sizes: [512, 32768, 1, 768], world: 3}
+    - # BenchmarkProblemSizeGroup
+      InitialSolutionParameters:
+      BenchmarkCommonParameters:
+        - KernelLanguage: ["Assembly"]
+      ForkParameters:
+        - MatrixInstruction:
+          - [16, 16, 32, 1,  1, 8, 4,  2, 2]   # MT 256x128
+          - [16, 16, 32, 1,  1, 4, 8,  2, 2]   # MT 128x256
+          - [16, 16, 32, 1,  1, 4, 8,  4, 1]   # MT 256x128, waves 4x1
+        - DepthU: [32]
+        - PrefetchGlobalRead: [1, 2]
+        - PrefetchLocalRead: [1]
+        - ExpandPointerSwap: [False]
+        - DirectToLds: [0, 1]
+        - StaggerU: [0]
+        - WorkGroupMapping: [1]
+        - A2ASubRounds: [1]
+      BenchmarkJoinParameters:
+      BenchmarkFinalParameters:
+        - ProblemSizes:
+          - Exact: {sizes: [3072, 2048, 1, 4096], world: 2}
+          - Exact: {sizes: [3072, 2000, 1, 4096], world: 4}
+          - Exact: {sizes: [3072, 2048, 1, 4096], world: 8}
+          - Exact: {sizes: [3072, 300, 1, 2048], world: 8}
+    - # BenchmarkProblemSizeGroup
+      InitialSolutionParameters:
+      BenchmarkCommonParameters:
+        - KernelLanguage: ["Assembly"]
+      ForkParameters:
+        - MatrixInstruction:
+          - [16, 16, 32, 1,  1, 8, 4,  2, 2]   # MT 256x128
+          - [16, 16, 32, 1,  1, 4, 8,  2, 2]   # MT 128x256
+        - DepthU: [64]
+        - PrefetchGlobalRead: [2]
+        - PrefetchLocalRead: [1]
+        - ExpandPointerSwap: [False]
+        - DirectToLds: [1]
+        - UseSubtileImpl: [True]
+        - StaggerU: [0]
+        - WorkGroupMapping: [1]
+        - A2ASubRounds: [1, 2]
+      BenchmarkJoinParameters:
+      BenchmarkFinalParameters:
+        - ProblemSizes:
+          - Exact: {sizes: [3072, 2048, 1, 4096], world: 2}
+          - Exact: {sizes: [3072, 2000, 1, 4096], world: 4}
+          - Exact: {sizes: [3072, 2048, 1, 4096], world: 8}
+          - Exact: {sizes: [3072, 300, 1, 2048], world: 8}
 
 LibraryLogic:
   ScheduleName: "a2a_gemm_loop_gfx950"

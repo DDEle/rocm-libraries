@@ -91,7 +91,7 @@ typedef enum {
  *  These values are disjoint from those of ``hipblasLtExperimentalFuseableEpilogue_t``.
  */
 typedef enum {
-  HIPBLASLT_EXPERIMENTAL_FUSEABLE_PROLOGUE_A2A_PREFIX = 6, /**<Collective: before the main loop, gather a leading run ``[0, AK)`` of B's K positions from the ranks of the registered device communicator, so that rank ``r`` multiplies A by the K run assembled from block ``r`` of every rank's B; see ``HIPBLASLT_EXPERIMENTAL_FUSION_A2A_PEER_B_PTRS`` for the layout. ``AK`` is K in this release. With ``HIPBLASLT_EXPERIMENTAL_FUSION_A2A_STAGING_KEEP``, the staging buffer afterwards holds ``world * N * (K / world)`` elements laid out ``[source, token, k]`` with k contiguous, block ``j`` being the block rank ``j``'s B holds for this rank. Single stage; not chainable.*/
+  HIPBLASLT_EXPERIMENTAL_FUSEABLE_PROLOGUE_A2A_PREFIX = 6, /**<Collective: before the main loop, gather a leading run ``[0, AK)`` of B's K positions from the ranks of the registered device communicator, so that rank ``r`` multiplies A by the K run assembled from block ``r`` of every rank's B; see ``HIPBLASLT_EXPERIMENTAL_FUSION_A2A_PEER_B_PTRS`` for the layout. ``AK`` is K in this release. With ``HIPBLASLT_EXPERIMENTAL_FUSION_A2A_STAGING_KEEP``, the staging buffer afterwards holds the gathered B as ``N * K`` elements laid out ``[token, k]`` with k contiguous, K positions ``[j * K / world, (j + 1) * K / world)`` being the block rank ``j``'s B holds for this rank. Single stage; not chainable.*/
 } hipblasLtExperimentalFuseablePrologue_t;
 
 /*! \ingroup experimental_module

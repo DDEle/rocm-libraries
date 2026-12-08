@@ -10836,6 +10836,12 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       if kernel["ProblemType"]["FusedA2A"] == "GemmRS":
         # Owner rank of this WG's token segment, -1 when the segment is this rank's own.
         self.defineSgpr("FusedRSDst", 1)
+    if kernel["ProblemType"]["FusedA2A"] == "AGGemm":
+      self.defineSgpr("FusedCounterPtr", 2, 2)
+      self.defineSgpr("FusedNShard", 1)
+      self.defineSgpr("FusedTokenTiles", 1)
+      # Source rank of this WG's B segment, -1 when it is this rank's own.
+      self.defineSgpr("FusedAGSrc", 1)
 
     # Calculate numSgpr preload
     self.states.preloadGuard = []

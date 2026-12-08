@@ -160,6 +160,26 @@ TEST(FusedA2AProblem, SolveRejectsAMismatchedFusedMode)
     EXPECT_THROW(solution.solve(fused, inputs, gpu), std::runtime_error);
 }
 
+TEST(FusedA2AProblem, SolveRejectsAGGemmWithMoreThanOneRank)
+{
+    auto problem = fusedProblem(3072, 512, 3072, 2, 2048);
+    problem.setFusedA2A(FusedA2A::AGGemm);
+    ContractionSolution solution;
+    ContractionInputs   inputs;
+    AMDGPU              gpu;
+
+    solution.problemType.fusedA2A = FusedA2A::AGGemm;
+    try
+    {
+        solution.solve(problem, inputs, gpu);
+        FAIL() << "solve did not throw";
+    }
+    catch(std::runtime_error const& e)
+    {
+        EXPECT_NE(std::string(e.what()).find("world > 1"), std::string::npos) << e.what();
+    }
+}
+
 namespace
 {
     template <typename T>

@@ -1524,7 +1524,8 @@ def _fusedDispatchRemap(writer, kernel, name, tagPrefix, headComment, selectUnit
     Prefix: loads FusedMyRank, FusedW and counter_ptr, forms u from WorkGroup0/1 (cluster index
     under a cluster), and latches FusedTokenTiles = segBands = (N1/Ck)/W and FusedNShard = N/W.
     selectUnit(module, r) emits the mode-specific selection from u, leaving the band in r.band
-    and writing FusedRSDst. Suffix: WorkGroup0 = m*Cs + peer x, WorkGroup1 = band*Ck + peer y.
+    and writing the mode's own source or destination register.
+    Suffix: WorkGroup0 = m*Cs + peer x, WorkGroup1 = band*Ck + peer y.
 
     r carries rank, W, u, q, b, o, x, t, R, m, bands, band, tmp, wavewidth, cluster.
     """
@@ -1654,3 +1655,44 @@ def FusedRSWgRemap(writer, kernel):
     return _fusedDispatchRemap(writer, kernel, "FusedRSWgRemap", "fusedRSWgRemap",
                                "fused-RS: tile from the dispatch index, PUSH units before RECV units",
                                _fusedRSSelectUnit)
+
+def _fusedAGSelectUnit(module, r):
+    """AGGemm selection: own-segment units (q < segBands) first, then the remote rounds."""
+    sRank, sW, sU, sQ, sB, sO, sX, sT = r.rank, r.W, r.u, r.q, r.b, r.o, r.x, r.t
+    segBands = sgpr("FusedTokenTiles")
+    module.add(SMulI32(dst=sgpr(sX), src0=sgpr(sRank), src1=segBands, comment="myRank*segBands"))
+    module.add(SAddU32(dst=sgpr(sX), src0=sgpr(sX), src1=sgpr(sQ), comment="local band"))
+    module.add(SMaxU32(dst=sgpr(sT), src0=sgpr(sQ), src1=segBands, comment="max(q, segBands)"))
+    module.add(SSubU32(dst=sgpr(sT), src0=sgpr(sT), src1=segBands, comment="q' = remote unit index"))
+    module.add(SSubU32(dst=sgpr(sU), src0=sgpr(sW), src1=1, comment="W-1"))
+    module.add(SMaxU32(dst=sgpr(sU), src0=sgpr(sU), src1=1, comment="max(W-1, 1)"))
+    module.add(scalarUInt24DivideAndRemainder(
+        qReg=sB, dReg=sT, divReg=sU, rReg=sO, tmpVgprRes=r.tmp, wavewidth=r.wavewidth))
+    module.add(SAddU32(dst=sgpr(sO), src0=sgpr(sO), src1=sgpr(sRank), comment="myRank+o ..."))
+    module.add(SAddU32(dst=sgpr(sO), src0=sgpr(sO), src1=1, comment="... + 1"))
+    module.add(SSubU32(dst=sgpr(sU), src0=sgpr(sO), src1=sgpr(sW)))
+    module.add(SCmpGeU32(src0=sgpr(sO), src1=sgpr(sW)))
+    module.add(SCSelectB32(dst=sgpr(sO), src0=sgpr(sU), src1=sgpr(sO), comment="source = (myRank+1+o) % W"))
+    module.add(SMulI32(dst=sgpr(sU), src0=sgpr(sO), src1=segBands, comment="source*segBands"))
+    module.add(SAddU32(dst=sgpr(sB), src0=sgpr(sB), src1=sgpr(sU), comment="remote band"))
+
+    module.add(SCmpLtU32(src0=sgpr(sQ), src1=segBands, comment="q < segBands? (local)"))
+    module.add(SCSelectB32(dst=sgpr(r.band), src0=sgpr(sX), src1=sgpr(sB),
+                           comment="band = local band if local else remote band"))
+    module.add(SCSelectB32(dst=sgpr("FusedAGSrc"), src0=-1, src1=sgpr(sO),
+                           comment="FusedAGSrc = -1 if local else source"))
+
+def FusedAGWgRemap(writer, kernel):
+    """Emit the FusedA2A=AGGemm map from the dispatch index u to the tile and FusedAGSrc.
+
+        R = N0/Cs,  segBands = (N1/Ck)/W,  q, m = u // R, u % R
+        q <  segBands:  band = myRank*segBands + q,  src = -1
+        q >= segBands:  q' = q - segBands,  b, o = q' // (W-1), q' % (W-1),
+                        src = (myRank+1+o) % W,  band = src*segBands + b
+        WorkGroup0 = m*Cs + peer x,  WorkGroup1 = band*Ck + peer y,  FusedAGSrc = src
+
+    Latches FusedCounterPtr, FusedTokenTiles = segBands and FusedNShard = N/W as GemmRS does.
+    """
+    return _fusedDispatchRemap(writer, kernel, "FusedAGWgRemap", "fusedAGWgRemap",
+                               "fused-AG: tile from the dispatch index, own units before remote rounds",
+                               _fusedAGSelectUnit)

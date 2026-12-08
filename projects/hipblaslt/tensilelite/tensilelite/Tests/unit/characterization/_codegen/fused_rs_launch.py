@@ -41,7 +41,8 @@ REMAP_COMMENTS = {
     "FusedMyRank, FusedW", "counter_ptr", "wait FusedMyRank, FusedW and counter_ptr",
     "R = N0 / Cs (dispatch units per band)", "bands = N1 / Ck", "cy", "cx", "u = cy*R ...",
     "... + cx (cluster dispatch index)", "peer x", "peer y", "u = wg1*N0 ...", "... + wg0 (dispatch index)",
-    "FusedRSDst = dst if PUSH else -1", "WorkGroup0 = m * Cs + peer x", "WorkGroup1 = band * Ck + peer y",
+    "FusedRSDst = dst if PUSH else -1", "FusedAGSrc = -1 if local else source",
+    "WorkGroup0 = m * Cs + peer x", "WorkGroup1 = band * Ck + peer y",
 }
 TOTAL_WGS = "FusedTotalWGs = NumWorkGroups0 * NumWorkGroups1 (counter3 election target)"
 RANK_W = "FusedMyRank, FusedW"
@@ -134,9 +135,9 @@ def remap_window(lines):
 
 
 class Kernel:
-    """Parsed .s of one GemmRS kernel."""
+    """Parsed .s of one GemmRS kernel, or with gated=False of any fused kernel with a remap."""
 
-    def __init__(self, src, cluster_dim):
+    def __init__(self, src, cluster_dim, gated=True):
         self.src = src
         self.cs, self.ck = cluster_dim or (1, 1)
         self.mt0, self.mt1 = (int(x) for x in re.search(r"_MT(\d+)x(\d+)x", src).groups())
@@ -152,7 +153,7 @@ class Kernel:
             if m:
                 self.labels[m.group(1)] = i
         self.gates = [i for i, (code, c) in enumerate(self.lines) if code and c == GATE]
-        assert self.gates, "no GemmRS store-pass gate"
+        assert self.gates or not gated, "no GemmRS store-pass gate"
         self.waits = [i for i, (code, c) in enumerate(self.lines) if code and c == RECV_WAIT]
         self.waves = int(re.search(r"\.max_flat_workgroup_size:\s+(\d+)", src).group(1)) // LANES
         self.num_acc = self.mt0 * self.mt1 // (self.waves * LANES)
@@ -351,8 +352,8 @@ class World:
         """The launch of rank r that queued the packet at byte `pos` of its queue to j, under launch_streams."""
         return max((n for start, n in self._starts[(r, j)] if start <= pos), default=None)
 
-    def remap(self, rank, wg0, wg1):
-        """{"s[sgpr<name>]": value} for every name in REMAPPED after the remap of work-group (wg0, wg1), run
+    def remap(self, rank, wg0, wg1, names=REMAPPED):
+        """{"s[sgpr<name>]": value} for every name in `names` after the remap of work-group (wg0, wg1), run
         on lane 0 only."""
         k = self.k
         s = {}
@@ -365,7 +366,7 @@ class World:
         first, last = k.remap
         for pc in range(first, last + 1):
             assert self._step(None, rank, st, pc) == pc + 1, f"line {pc}: branch inside the remap"
-        return {"s[sgpr%s]" % name: s[k.sreg("sgpr" + name)] for name in REMAPPED}
+        return {"s[sgpr%s]" % name: s[k.sreg("sgpr" + name)] for name in names}
 
     def work_groups(self, rank):
         """[(u, wg0, wg1, registers after the remap)] in dispatch order."""

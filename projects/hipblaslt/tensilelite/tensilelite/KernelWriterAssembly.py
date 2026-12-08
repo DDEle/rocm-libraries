@@ -120,7 +120,7 @@ from .Common.LdsReadPlan import fp32_lds_read_bytes, validate_gfx1250_fp32_lds_r
 from .Common.MatrixInstructionNaming import dataTypeNameAbbrevToInstType, matrixInstructionTypes
 from .Common.RegisterPool import RegisterPool, allocTmpGpr, allocTmpGprList, tmpGprStart
 from .Components.WorkGroupMappingAlgos import DefaultWGM, wgmXCC, SpaceFillingCurveWalk, \
-  FusedA2AWgRemap, FusedRSWgRemap
+  FusedA2AWgRemap, FusedRSWgRemap, FusedAGWgRemap
 
 from .KernelWriter import KernelWriter, ABMatrixInfo
 from .SolutionStructs.Naming import getKernelFileBase
@@ -5016,10 +5016,10 @@ class KernelWriterAssembly(KernelWriter):
 
     # Start of WGM algos
     sgprWGM = "WGM"
-    if kernel["ProblemType"]["FusedA2A"] == "AGGemm":
-      raise NotImplementedError("FusedA2A=AGGemm work-group remap is not implemented")
     if kernel["ProblemType"]["FusedA2A"] == "GemmRS":
       module.add(FusedRSWgRemap(self, kernel))
+    elif kernel["ProblemType"]["FusedA2A"] == "AGGemm":
+      module.add(FusedAGWgRemap(self, kernel))
     elif len(kernel["SpaceFillingAlgo"]):
       module.addComment0("Start of Generic WGM algo")
       self.states.WGMTransformLevels = len(kernel["SpaceFillingAlgo"])

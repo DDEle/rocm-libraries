@@ -160,26 +160,6 @@ TEST(FusedA2AProblem, SolveRejectsAMismatchedFusedMode)
     EXPECT_THROW(solution.solve(fused, inputs, gpu), std::runtime_error);
 }
 
-TEST(FusedA2AProblem, SolveRejectsAGGemmWithMoreThanOneRank)
-{
-    auto problem = fusedProblem(3072, 512, 3072, 2, 2048);
-    problem.setFusedA2A(FusedA2A::AGGemm);
-    ContractionSolution solution;
-    ContractionInputs   inputs;
-    AMDGPU              gpu;
-
-    solution.problemType.fusedA2A = FusedA2A::AGGemm;
-    try
-    {
-        solution.solve(problem, inputs, gpu);
-        FAIL() << "solve did not throw";
-    }
-    catch(std::runtime_error const& e)
-    {
-        EXPECT_NE(std::string(e.what()).find("world > 1"), std::string::npos) << e.what();
-    }
-}
-
 TEST(FusedA2AProblem, SolveRejectsAGGemmPointerArrayBatch)
 {
     auto problem = fusedProblem(3072, 512, 3072, 1, 2048);
@@ -541,40 +521,21 @@ TEST(FusedA2AClientProblemFactory, AGGemmBHoldsOwnTokensAndGatherBufferAllOfThem
     }
 }
 
-TEST(FusedA2AClientProblemFactory, AGGemmSolutionCheckRejectsMoreThanOneRank)
+TEST(FusedA2AClientProblemFactory, AGGemmSolutionCheckAcceptsAnyRank)
 {
-    ContractionSolution solution;
-    solution.sizeMapping.macroTile.y = 128;
-    AMDGPU gpu;
-    for(int world : {2, 4})
+    for(int world : {1, 2, 4})
     {
-        auto args = factoryArgs(true, 1);
+        SCOPED_TRACE(world);
+        ContractionSolution solution;
+        solution.sizeMapping.macroTile.y = 128;
+        AMDGPU gpu;
+        auto   args = factoryArgs(true, 1);
         setOption(args, "fused-a2a", FusedA2A::AGGemm);
         setOption(args, "world", std::vector<int>{world});
         Client::ClientProblemFactory factory(args);
-        try
-        {
-            Client::checkFusedA2ASolution(
-                *factory.problems().at(0), solution, gpu, static_cast<size_t>(world));
-            FAIL() << "no throw at world " << world;
-        }
-        catch(std::runtime_error const& e)
-        {
-            EXPECT_NE(std::string(e.what()).find("only world 1"), std::string::npos) << e.what();
-        }
+        EXPECT_NO_THROW(Client::checkFusedA2ASolution(
+            *factory.problems().at(0), solution, gpu, static_cast<size_t>(world)));
     }
-}
-
-TEST(FusedA2AClientProblemFactory, AGGemmSolutionCheckAcceptsOneRank)
-{
-    ContractionSolution solution;
-    solution.sizeMapping.macroTile.y = 128;
-    AMDGPU              gpu;
-    auto                args = factoryArgs(true, 1);
-    setOption(args, "fused-a2a", FusedA2A::AGGemm);
-    setOption(args, "world", std::vector<int>{1});
-    Client::ClientProblemFactory factory(args);
-    EXPECT_NO_THROW(Client::checkFusedA2ASolution(*factory.problems().at(0), solution, gpu, 1));
 }
 
 TEST(FusedA2AClientProblemFactory, AGGemmKeepsPaddedBStrides)

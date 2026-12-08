@@ -183,7 +183,7 @@ namespace TensileLite
 
                 m_agRefProblem.reset();
                 if(auto const* gemm = dynamic_cast<ContractionProblemGemm const*>(problem);
-                   gemm != nullptr && gemm->fusedA2A() == FusedA2A::AGGemm && gemm->world() > 1)
+                   gemm != nullptr && gemm->fusedA2A() == FusedA2A::AGGemm)
                 {
                     m_agShards.clear();
                     for(auto const& ref : m_referenceInputs)
@@ -286,7 +286,7 @@ namespace TensileLite
                 // The reference only needs recomputing if that actually rewrote them. The epoch
                 // is the single source of truth for that; do not re-derive it from arch/format.
                 bool agRebuilt = false;
-                if(gemm->fusedA2A() == FusedA2A::AGGemm && gemm->world() > 1)
+                if(gemm->fusedA2A() == FusedA2A::AGGemm)
                     for(size_t d = 0; d < m_devices->size(); d++)
                         if((*m_devices)[d]->dataInit->inputEpoch(solution)
                            != m_referenceInputEpoch[d])

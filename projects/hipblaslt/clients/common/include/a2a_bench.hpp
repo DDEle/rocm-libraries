@@ -273,14 +273,14 @@ namespace hipblaslt_bench
 
     // D must equal a plain GEMM of A with the gathered B, and the same C: K block s
     // of the gathered B is block `rank` of rank s's B. With gatherKeep the staging
-    // buffer must hold those blocks too, laid out [s, token, k].
+    // buffer must hold the gathered B too.
     inline bool a2a_gemm_check(const LauncherEnv& env,
                                const Arguments&   arg,
                                RankResources&     res,
                                int64_t            launchIndex)
     {
         const size_t world = arg.a2a_world, n = arg.N[0], k = arg.K[0], kLocal = k / world;
-        std::vector<hipblasLtBfloat16> gathered(k * n), kept(k * n);
+        std::vector<hipblasLtBfloat16> gathered(k * n);
         for(uint32_t s = 0; s < world; ++s)
         {
             const std::vector<hipblasLtBfloat16> peer = a2a_gemm_b(arg, s, launchIndex);
@@ -288,9 +288,6 @@ namespace hipblaslt_bench
                 std::memcpy(gathered.data() + t * k + s * kLocal,
                             peer.data() + (size_t(env.rank) * n + t) * kLocal,
                             kLocal * sizeof(hipblasLtBfloat16));
-            std::memcpy(kept.data() + s * n * kLocal,
-                        peer.data() + size_t(env.rank) * n * kLocal,
-                        n * kLocal * sizeof(hipblasLtBfloat16));
         }
 
         size_t keptMismatches = 0;
@@ -302,7 +299,7 @@ namespace hipblaslt_bench
                                    landed.size() * sizeof(landed[0]),
                                    hipMemcpyDeviceToHost));
             for(size_t i = 0; i < landed.size(); ++i)
-                keptMismatches += std::memcmp(&landed[i], &kept[i], sizeof(landed[i])) != 0;
+                keptMismatches += std::memcmp(&landed[i], &gathered[i], sizeof(landed[i])) != 0;
             if(keptMismatches != 0)
                 hipblaslt_cerr << "error: rank " << env.rank << " launch " << launchIndex << ": "
                                << keptMismatches << " of " << landed.size()

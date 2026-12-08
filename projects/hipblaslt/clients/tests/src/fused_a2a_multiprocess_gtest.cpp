@@ -258,7 +258,7 @@ TEST(FusedA2AWorldShape_smoke, EveryWorldFrom2To8FitsTheA2AGemmShape)
         const int64_t k        = a2a_gemm_bound_for_world(world);
         const int64_t rowBytes = (k / int64_t(world)) * int64_t(sizeof(hipblasLtBfloat16));
         EXPECT_EQ(k % (kA2AGemmMaxBoundStep * int64_t(world)), 0) << "world " << world;
-        EXPECT_LE(rowBytes / 16, int64_t{1} << 14) << "world " << world;
+        EXPECT_LE(k * int64_t(sizeof(hipblasLtBfloat16)) / 16, int64_t{1} << 14) << "world " << world;
         EXPECT_EQ((kA2AGemmTokens * rowBytes) % 128, 0) << "world " << world;
     }
 
@@ -422,7 +422,7 @@ TEST_P(FusedA2AMultiProcess_multi_gpu, ReusedChannelsStayCorrect)
                       {{"A2A_COLLECTIVE", collective_name(std::get<0>(GetParam()))}});
 }
 
-TEST_P(FusedA2AStagingKeep_multi_gpu, StagingBufferHoldsEveryRankInRankOrder)
+TEST_P(FusedA2AStagingKeep_multi_gpu, StagingBufferHoldsTheGatheredB)
 {
     expect_ranks_pass(
         GetParam(),

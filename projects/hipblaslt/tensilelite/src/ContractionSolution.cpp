@@ -1940,9 +1940,11 @@ namespace TensileLite
                                      "WorkGroupMappingXCC = 1; got "
                                      + std::to_string(wgm) + " and " + std::to_string(wgmxcc)
                                      + ".");
-        if(problemType.fusedA2A == FusedA2A::GemmRS && (wgm != 1 || wgmxcc > 1))
-            throw std::runtime_error("[fused-a2a] GemmRS requires WorkGroupMapping = 1 and "
-                                     "WorkGroupMappingXCC = 1; got "
+        if((problemType.fusedA2A == FusedA2A::GemmRS || problemType.fusedA2A == FusedA2A::AGGemm)
+           && (wgm != 1 || wgmxcc > 1))
+            throw std::runtime_error("[fused-a2a] " + ToString(problemType.fusedA2A)
+                                     + " requires WorkGroupMapping = 1 and "
+                                       "WorkGroupMappingXCC = 1; got "
                                      + std::to_string(wgm) + " and " + std::to_string(wgmxcc)
                                      + ".");
 
@@ -5225,6 +5227,9 @@ namespace TensileLite
         if(problemType.fusedA2A != problem.fusedA2A())
             throw std::runtime_error("[fused-a2a] solution is " + ToString(problemType.fusedA2A)
                                      + ", problem is " + ToString(problem.fusedA2A()));
+        if(problemType.fusedA2A == FusedA2A::AGGemm && problem.world() > 1)
+            throw std::runtime_error("[fused-a2a] AGGemm with world > 1 is not supported; got "
+                                     + std::to_string(problem.world()) + ".");
         calculateAutoGSU(problem, &hardware);
         if(Debug::Instance().printWinningKernelName())
             std::cout << "Running kernel: " << this->KernelName()

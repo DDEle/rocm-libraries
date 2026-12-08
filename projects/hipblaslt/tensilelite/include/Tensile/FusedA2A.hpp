@@ -16,6 +16,7 @@ namespace TensileLite
         GemmA2A,
         A2AGemm,
         GemmRS,
+        AGGemm,
         Count
     };
 
@@ -31,6 +32,8 @@ namespace TensileLite
             return "A2AGemm";
         case FusedA2A::GemmRS:
             return "GemmRS";
+        case FusedA2A::AGGemm:
+            return "AGGemm";
         default:
             return "Invalid";
         }
@@ -52,6 +55,6 @@ namespace TensileLite
                 return stream;
             }
         throw std::invalid_argument("FusedA2A '" + name
-                                    + "' is not one of Disabled, GemmA2A, A2AGemm, GemmRS");
+                                    + "' is not one of Disabled, GemmA2A, A2AGemm, GemmRS, AGGemm");
     }
 } // namespace TensileLite

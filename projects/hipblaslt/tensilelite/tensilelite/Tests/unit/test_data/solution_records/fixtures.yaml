@@ -211,3 +211,12 @@ gfx1250-streamk-cluster-gemm-rs:
     ProblemType.UseBeta: false
     ProblemType.DestDataType: 7  # BFloat16
     MacroTile1: 64
+
+# AGGemmShape on a 256x128 tile and a 2x4 cluster.
+gfx1250-streamk-cluster-ag-gemm:
+  base: gfx1250-streamk-cluster
+  set:
+    MacroTile0: 256
+    MacroTile1: 128
+    ClusterDim: [2, 4]
+    ProblemType.FusedA2A: AGGemm

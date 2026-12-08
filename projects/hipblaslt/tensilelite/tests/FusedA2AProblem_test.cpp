@@ -149,6 +149,26 @@ TEST(FusedA2AProblem, SolveRejectsAMismatchedFusedMode)
     EXPECT_THROW(solution.solve(fused, inputs, gpu), std::runtime_error);
 }
 
+TEST(FusedA2AProblem, SolveRejectsAGGemmWithMoreThanOneRank)
+{
+    auto problem = fusedProblem(3072, 512, 3072, 2, 2048);
+    problem.setFusedA2A(FusedA2A::AGGemm);
+    ContractionSolution solution;
+    ContractionInputs   inputs;
+    AMDGPU              gpu;
+
+    solution.problemType.fusedA2A = FusedA2A::AGGemm;
+    try
+    {
+        solution.solve(problem, inputs, gpu);
+        FAIL() << "solve did not throw";
+    }
+    catch(std::runtime_error const& e)
+    {
+        EXPECT_NE(std::string(e.what()).find("world > 1"), std::string::npos) << e.what();
+    }
+}
+
 namespace
 {
     template <typename T>
@@ -463,6 +483,93 @@ TEST(GemmRSShape, RuntimeWgmOverrideThrows)
     EXPECT_THROW(pack(1, 1), std::runtime_error);
     solution.problemType.fusedA2A = FusedA2A::GemmA2A;
     EXPECT_NO_THROW(pack(1, 1));
+}
+
+namespace
+{
+    using Predicates::Contraction::AGGemmShape;
+
+    ContractionProblemGemm agProblem(size_t M, size_t N, uint32_t world, size_t batch = 1)
+    {
+        auto p = fusedProblem(M, N, M, world, N, batch);
+        p.setFusedA2A(FusedA2A::AGGemm);
+        return p;
+    }
+
+    ContractionProblemGemm agWithB(std::initializer_list<size_t> sizes,
+                                   std::initializer_list<size_t> strides)
+    {
+        auto p = agProblem(4608, 16384, 4);
+        p.resetTensor(ContractionProblemGemm::TENSOR::B, rocisa::DataType::BFloat16, sizes, strides);
+        return p;
+    }
+
+    ContractionProblemGemm agWithExtent(int64_t extent)
+    {
+        auto p = agProblem(4608, 16384, 4);
+        p.setFusedA2AExtent(extent);
+        return p;
+    }
+}
+
+TEST(AGGemmShape, Conditions)
+{
+    // {MT0, MT1, Cs, Ck, pitch bits, rect_x bits}; W * MT1 * Ck = 2048 and MT0 * Cs = 512 at W = 4.
+    std::array<int64_t, 6> const ag256{256, 256, 2, 2, 16, 16};
+    struct Case
+    {
+        std::array<int64_t, 6> shape;
+        ContractionProblemGemm problem;
+        bool                   admitted;
+        char const*            what;
+    };
+    std::vector<Case> const cases{
+        {ag256, agProblem(4608, 16384, 4), true, "TP4 QKV"},
+        {ag256, agProblem(4608, 16384, 2), true, "W = 2"},
+        {ag256, agProblem(4608, 16384, 1), true, "W = 1"},
+        {ag256, agProblem(4608, 2048, 0), false, "world 0"},
+        {ag256, agProblem(4608, 16384, 4, 2), false, "batch 2"},
+        {ag256, agProblem(4608, 3 * 2048 + 1024, 4), false, "N not in world bands"},
+        {{256, 256, 2, 1, 16, 16}, agProblem(4608, 3 * 2048 + 1024, 4), true, "Ck 1"},
+        {ag256, agProblem(4608 + 256, 16384, 4), false, "M not in cluster tiles"},
+        {{256, 256, 1, 2, 16, 16}, agProblem(4608 + 256, 16384, 4), true, "Cs 1"},
+        {ag256, agProblem(4608, 0, 4), false, "no band"},
+        {ag256, agProblem(4608, 32 * 2048, 4), true, "32 bands"},
+        {ag256, agProblem(4608, 33 * 2048, 4), false, "33 bands"},
+        {ag256, agWithExtent(4608), false, "extent != N"},
+        {ag256, agWithB({2048, 16384, 1}, {1, 2056, 2056 * 16384}), false, "ldb != K"},
+        {ag256, agWithB({2048, 16384, 1}, {2, 2048, 2048 * 16384}), false, "B strided along K"},
+        {ag256, agWithB({2052, 16384, 1}, {1, 2052, 2052 * 16384}), false, "K * 2 % 16"},
+        {{256, 256, 2, 2, 9, 16}, agProblem(4608, 16384, 4), true, "pitch 9 bits"},
+        {{256, 256, 2, 2, 8, 16}, agProblem(4608, 16384, 4), false, "pitch 8 bits"},
+        {{256, 256, 2, 2, 16, 9}, agProblem(4608, 16384, 4), true, "rect_x 9 bits"},
+        {{256, 256, 2, 2, 16, 8}, agProblem(4608, 16384, 4), false, "rect_x 8 bits"},
+        {{256, 32768, 1, 2, 16, 16}, agProblem(4608, 2 * 65536, 2), true, "band rows 2^16"},
+        {{256, 65536, 1, 2, 16, 16}, agProblem(4608, 2 * 131072, 2), false, "band rows 2^17"},
+    };
+    for(auto const& c : cases)
+        EXPECT_EQ(AGGemmShape(c.shape)(c.problem), c.admitted) << c.what;
+
+    auto indivisible = agProblem(8192, 3 * 1024, 4);
+    for(auto mode : {FusedA2A::GemmRS, FusedA2A::Disabled})
+    {
+        indivisible.setFusedA2A(mode);
+        EXPECT_TRUE(AGGemmShape(ag256)(indivisible)) << ToString(mode);
+    }
+}
+
+TEST(AGGemmShape, SetA2ABufGathersBsSegmentsInBsType)
+{
+    for(uint32_t world : {1u, 2u, 4u})
+    {
+        auto         p    = agProblem(3072, 512, world);
+        size_t const segN = 512 / world;
+        p.setA2ABuf();
+        auto const& gathered = p.tensors()[ContractionProblemGemm::TENSOR::A2A_BUF];
+        EXPECT_EQ(gathered.dataType(), p.b().dataType());
+        EXPECT_EQ(gathered.sizes(), (std::vector<size_t>{2048, segN, world})) << world;
+        EXPECT_EQ(gathered.strides(), (std::vector<size_t>{1, 2048, 2048 * segN})) << world;
+    }
 }
 
 TEST(GemmRSReference, OwnSegmentIsRoundedOnce)

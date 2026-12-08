@@ -565,6 +565,17 @@ def separateEpilogueLdsOverlap(state, epilogueSize):
   return None
 
 
+def _fusedSegmentGates(state):
+  """(bad, need) pairs for the solution parameters GemmRS and AGGemm both require."""
+  cs, ck = state["ClusterDim"]
+  return ((cs & (cs - 1) or ck & (ck - 1), "a power-of-two ClusterDim"),
+          (state["ClusterAIDMapping"] != -1, "ClusterAIDMapping=-1"),
+          (state["WorkGroupMapping"] != 1, "WorkGroupMapping=1"),
+          (state["WorkGroupMappingXCC"] != 1, "WorkGroupMappingXCC=1"),
+          (state["SpaceFillingAlgo"], "SpaceFillingAlgo=[]"),
+          (state["UseSubtileImpl"], "UseSubtileImpl=0"))
+
+
 def _disableRuntimeStaggerU(state):
   state["StaggerU"] = 0
   state["StaggerUMapping"] = 0
@@ -3168,8 +3179,8 @@ class Solution(collections.abc.Mapping):
         reject(state, printRejectionReason,
                "FusedA2A=%s requires a gfx94x/gfx95x/gfx1250 ISA" % fusedA2A)
         return
-      if fusedA2A == "GemmRS" and isa[:2] != (12, 5):
-        reject(state, printRejectionReason, "FusedA2A=GemmRS requires a gfx1250 ISA")
+      if fusedA2A in ("GemmRS", "AGGemm") and isa[:2] != (12, 5):
+        reject(state, printRejectionReason, "FusedA2A=%s requires a gfx1250 ISA" % fusedA2A)
         return
       if isPersistent(state):
         reject(state, printRejectionReason,
@@ -3203,15 +3214,18 @@ class Solution(collections.abc.Mapping):
                  "FusedA2A=GemmA2A on gfx1250 does not support %s" % ", ".join(unsupported))
           return
 
+    if fusedA2A == "AGGemm":
+      if not state["TDMInst"]:
+        reject(state, printRejectionReason, "FusedA2A=AGGemm requires TDMInst")
+        return
+      for bad, need in _fusedSegmentGates(state):
+        if bad:
+          reject(state, printRejectionReason, "FusedA2A=AGGemm requires " + need)
+          return
+
     if fusedA2A == "GemmRS":
-      cs, ck = state["ClusterDim"]
       for bad, need in ((not state["ProblemType"]["HighPrecisionAccumulate"], "HighPrecisionAccumulate"),
-                        (cs & (cs - 1) or ck & (ck - 1), "a power-of-two ClusterDim"),
-                        (state["ClusterAIDMapping"] != -1, "ClusterAIDMapping=-1"),
-                        (state["WorkGroupMapping"] != 1, "WorkGroupMapping=1"),
-                        (state["WorkGroupMappingXCC"] != 1, "WorkGroupMappingXCC=1"),
-                        (state["SpaceFillingAlgo"], "SpaceFillingAlgo=[]"),
-                        (state["UseSubtileImpl"], "UseSubtileImpl=0"),
+                        *_fusedSegmentGates(state),
                         (state["InterleaveAlpha"] == 2, "InterleaveAlpha != 2"),
                         (state["CompactLoopStore"], "CompactLoopStore=False"),
                         (state["StoreRemapVectorWidth"] != 0, "StoreRemapVectorWidth=0")):

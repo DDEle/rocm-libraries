@@ -21,6 +21,7 @@
 ################################################################################
 
 
+from types import SimpleNamespace
 from ..ExecutionPolicy import isPersistent
 from ..SolutionStructs.Problem import isFusedPush
 from rocisa.code import Module, Label, ValueSet
@@ -1517,21 +1518,19 @@ def FusedA2AWgRemap(writer, kernel):
     writer.sgprPool.checkIn(sA)
     return module
 
-def FusedRSWgRemap(writer, kernel):
-    """Emit the FusedA2A=GemmRS map from the dispatch index u to the tile and FusedRSDst.
+def _fusedDispatchRemap(writer, kernel, name, tagPrefix, headComment, selectUnit):
+    """Emit a map from the dispatch index u to WorkGroup0/1 and the latched fused registers.
 
-        R = N0/Cs,  segBands = (N1/Ck)/W,  P = R*(W-1)*segBands,  q, m = u // R, u % R
-        u <  P:  b, o = q // (W-1), q % (W-1),  dst = (myRank+1+o) % W,  band = dst*segBands + b
-        u >= P:  band = myRank*segBands + q - (W-1)*segBands,  dst = -1
-        WorkGroup0 = m*Cs + peer x,  WorkGroup1 = band*Ck + peer y,  FusedRSDst = dst
+    Prefix: loads FusedMyRank, FusedW and counter_ptr, forms u from WorkGroup0/1 (cluster index
+    under a cluster), and latches FusedTokenTiles = segBands = (N1/Ck)/W and FusedNShard = N/W.
+    selectUnit(module, r) emits the mode-specific selection from u, leaving the band in r.band
+    and writing FusedRSDst. Suffix: WorkGroup0 = m*Cs + peer x, WorkGroup1 = band*Ck + peer y.
 
-    u = (WorkGroup0 >> log2(Cs)) + R*(WorkGroup1 >> log2(Ck)) under a cluster, else
-    WorkGroup1*N0 + WorkGroup0. Also latches FusedCounterPtr, FusedTokenTiles = segBands and
-    FusedNShard = segBands*MT1*Ck = N/W.
+    r carries rank, W, u, q, b, o, x, t, R, m, bands, band, tmp, wavewidth, cluster.
     """
     cs, ck = kernel["ClusterDim"]
     if cs & (cs - 1) or ck & (ck - 1):
-        raise RuntimeError("FusedRSWgRemap requires a power-of-two ClusterDim, got %s" % [cs, ck])
+        raise RuntimeError("%s requires a power-of-two ClusterDim, got %s" % (name, [cs, ck]))
     cluster = clusterEnabled(kernel["ClusterDim"])
     log2cs, log2ck = int(log2(cs)), int(log2(ck))
     mt1 = kernel["MacroTile1"]
@@ -1540,23 +1539,21 @@ def FusedRSWgRemap(writer, kernel):
     layout = fusedA2AKernArgLayout()
     fusedBase = writer.states.fusedA2AKernArgBase
 
-    module = Module("FusedRSWgRemap")
-    module.addComment1("fused-RS: tile from the dispatch index, PUSH units before RECV units")
+    module = Module(name)
+    module.addComment1(headComment)
 
-    sRank = writer.sgprPool.checkOutAligned(2, 2, tag="fusedRSWgRemap_rankW", preventOverflow=False)
+    pool = writer.sgprPool
+    sRank = pool.checkOutAligned(2, 2, tag=tagPrefix + "_rankW", preventOverflow=False)
     sW = sRank + 1
-    sU = writer.sgprPool.checkOut(1, tag="fusedRSWgRemap_u", preventOverflow=False)
-    sQ = writer.sgprPool.checkOut(1, tag="fusedRSWgRemap_q", preventOverflow=False)
-    sB = writer.sgprPool.checkOut(1, tag="fusedRSWgRemap_b", preventOverflow=False)
-    sO = writer.sgprPool.checkOut(1, tag="fusedRSWgRemap_o", preventOverflow=False)
-    sX = writer.sgprPool.checkOut(1, tag="fusedRSWgRemap_x", preventOverflow=False)
-    sT = writer.sgprPool.checkOut(1, tag="fusedRSWgRemap_t", preventOverflow=False)
-    sR = writer.sgprPool.checkOut(1, tag="fusedRSWgRemap_R", preventOverflow=False) \
-        if cluster else "NumWorkGroups0"
-    sC = writer.sgprPool.checkOut(1, tag="fusedRSWgRemap_bands", preventOverflow=False) \
-        if cluster else "NumWorkGroups1"
-    sM = writer.sgprPool.checkOut(1, tag="fusedRSWgRemap_m", preventOverflow=False) \
-        if cluster else "WorkGroup0"
+    sU = pool.checkOut(1, tag=tagPrefix + "_u", preventOverflow=False)
+    sQ = pool.checkOut(1, tag=tagPrefix + "_q", preventOverflow=False)
+    sB = pool.checkOut(1, tag=tagPrefix + "_b", preventOverflow=False)
+    sO = pool.checkOut(1, tag=tagPrefix + "_o", preventOverflow=False)
+    sX = pool.checkOut(1, tag=tagPrefix + "_x", preventOverflow=False)
+    sT = pool.checkOut(1, tag=tagPrefix + "_t", preventOverflow=False)
+    sR = pool.checkOut(1, tag=tagPrefix + "_R", preventOverflow=False) if cluster else "NumWorkGroups0"
+    sC = pool.checkOut(1, tag=tagPrefix + "_bands", preventOverflow=False) if cluster else "NumWorkGroups1"
+    sM = pool.checkOut(1, tag=tagPrefix + "_m", preventOverflow=False) if cluster else "WorkGroup0"
 
     module.add(SLoadB64(dst=sgpr(sRank, 2), base=sgpr("KernArgAddress", 2),
                         soffset=hex(fusedBase + layout["FusedMyRank"]), comment="FusedMyRank, FusedW"))
@@ -1581,7 +1578,7 @@ def FusedRSWgRemap(writer, kernel):
                            comment="... + wg0 (dispatch index)"))
     module.add(SWaitCnt(kmcnt=0, comment="wait FusedMyRank, FusedW and counter_ptr"))
 
-    tmpVgpr = writer.vgprPool.checkOutAligned(4, 2, "fusedRSWgRemap_div")
+    tmpVgpr = writer.vgprPool.checkOutAligned(4, 2, tagPrefix + "_div")
     tmpVgprRes = ContinuousRegister(idx=tmpVgpr, size=4)
     wavewidth = kernel["WavefrontSize"]
     module.add(scalarUInt24DivideAndRemainder(
@@ -1591,11 +1588,35 @@ def FusedRSWgRemap(writer, kernel):
                               comment="segN = segBands * (MT1=%u) * (Ck=%u)" % (mt1, ck)))
     module.add(scalarUInt24DivideAndRemainder(
         qReg=sQ, dReg=sU, divReg=sR, rReg=sM, tmpVgprRes=tmpVgprRes, wavewidth=wavewidth))
+
+    r = SimpleNamespace(rank=sRank, W=sW, u=sU, q=sQ, b=sB, o=sO, x=sX, t=sT, R=sR, m=sM, bands=sC,
+                        band=sB if cluster else "WorkGroup1", tmp=tmpVgprRes, wavewidth=wavewidth,
+                        cluster=cluster)
+    selectUnit(module, r)
+    writer.vgprPool.checkIn(tmpVgpr)
+
+    if cluster:
+        module.add(SLShiftLeftB32(dst=sgpr(sM), shiftHex=log2cs, src=sgpr(sM), comment="m * Cs"))
+        module.add(SAddU32(dst=sgpr("WorkGroup0"), src0=sgpr("WorkGroup0"), src1=sgpr(sM),
+                           comment="WorkGroup0 = m * Cs + peer x"))
+        module.add(SLShiftLeftB32(dst=sgpr(sB), shiftHex=log2ck, src=sgpr(sB), comment="band * Ck"))
+        module.add(SAddU32(dst=sgpr("WorkGroup1"), src0=sgpr("WorkGroup1"), src1=sgpr(sB),
+                           comment="WorkGroup1 = band * Ck + peer y"))
+        pool.checkIn(sM)
+        pool.checkIn(sC)
+        pool.checkIn(sR)
+
+    for s in (sT, sX, sO, sB, sQ, sU, sRank):
+        pool.checkIn(s)
+    return module
+
+def _fusedRSSelectUnit(module, r):
+    """GemmRS selection: PUSH units (u < P) first, then the RECV units of the own segment."""
+    sRank, sW, sU, sQ, sB, sO, sX, sT = r.rank, r.W, r.u, r.q, r.b, r.o, r.x, r.t
     module.add(SSubU32(dst=sgpr(sX), src0=sgpr(sW), src1=1, comment="W-1"))
     module.add(SMaxU32(dst=sgpr(sT), src0=sgpr(sX), src1=1, comment="max(W-1, 1)"))
     module.add(scalarUInt24DivideAndRemainder(
-        qReg=sB, dReg=sQ, divReg=sT, rReg=sO, tmpVgprRes=tmpVgprRes, wavewidth=wavewidth))
-    writer.vgprPool.checkIn(tmpVgpr)
+        qReg=sB, dReg=sQ, divReg=sT, rReg=sO, tmpVgprRes=r.tmp, wavewidth=r.wavewidth))
 
     module.add(SMulI32(dst=sgpr(sX), src0=sgpr(sX), src1=sgpr("FusedTokenTiles"),
                        comment="(W-1)*segBands (PUSH bands)"))
@@ -1610,25 +1631,26 @@ def FusedRSWgRemap(writer, kernel):
     module.add(SCSelectB32(dst=sgpr(sO), src0=sgpr(sT), src1=sgpr(sO), comment="dst = (myRank+1+o) % W"))
     module.add(SMulI32(dst=sgpr(sT), src0=sgpr(sO), src1=sgpr("FusedTokenTiles"), comment="dst*segBands"))
     module.add(SAddU32(dst=sgpr(sB), src0=sgpr(sB), src1=sgpr(sT), comment="PUSH band"))
-    module.add(SMulI32(dst=sgpr(sX), src0=sgpr(sX), src1=sgpr(sR), comment="P = R*(W-1)*segBands"))
+    module.add(SMulI32(dst=sgpr(sX), src0=sgpr(sX), src1=sgpr(r.R), comment="P = R*(W-1)*segBands"))
 
-    band = sB if cluster else "WorkGroup1"
     module.add(SCmpLtU32(src0=sgpr(sU), src1=sgpr(sX), comment="u < P? (PUSH)"))
-    module.add(SCSelectB32(dst=sgpr(band), src0=sgpr(sB), src1=sgpr(sQ),
+    module.add(SCSelectB32(dst=sgpr(r.band), src0=sgpr(sB), src1=sgpr(sQ),
                            comment="band = PUSH band if PUSH else own band"))
     module.add(SCSelectB32(dst=sgpr("FusedRSDst"), src0=sgpr(sO), src1=-1,
                            comment="FusedRSDst = dst if PUSH else -1"))
-    if cluster:
-        module.add(SLShiftLeftB32(dst=sgpr(sM), shiftHex=log2cs, src=sgpr(sM), comment="m * Cs"))
-        module.add(SAddU32(dst=sgpr("WorkGroup0"), src0=sgpr("WorkGroup0"), src1=sgpr(sM),
-                           comment="WorkGroup0 = m * Cs + peer x"))
-        module.add(SLShiftLeftB32(dst=sgpr(sB), shiftHex=log2ck, src=sgpr(sB), comment="band * Ck"))
-        module.add(SAddU32(dst=sgpr("WorkGroup1"), src0=sgpr("WorkGroup1"), src1=sgpr(sB),
-                           comment="WorkGroup1 = band * Ck + peer y"))
-        writer.sgprPool.checkIn(sM)
-        writer.sgprPool.checkIn(sC)
-        writer.sgprPool.checkIn(sR)
 
-    for s in (sT, sX, sO, sB, sQ, sU, sRank):
-        writer.sgprPool.checkIn(s)
-    return module
+def FusedRSWgRemap(writer, kernel):
+    """Emit the FusedA2A=GemmRS map from the dispatch index u to the tile and FusedRSDst.
+
+        R = N0/Cs,  segBands = (N1/Ck)/W,  P = R*(W-1)*segBands,  q, m = u // R, u % R
+        u <  P:  b, o = q // (W-1), q % (W-1),  dst = (myRank+1+o) % W,  band = dst*segBands + b
+        u >= P:  band = myRank*segBands + q - (W-1)*segBands,  dst = -1
+        WorkGroup0 = m*Cs + peer x,  WorkGroup1 = band*Ck + peer y,  FusedRSDst = dst
+
+    u = (WorkGroup0 >> log2(Cs)) + R*(WorkGroup1 >> log2(Ck)) under a cluster, else
+    WorkGroup1*N0 + WorkGroup0. Also latches FusedCounterPtr, FusedTokenTiles = segBands and
+    FusedNShard = segBands*MT1*Ck = N/W.
+    """
+    return _fusedDispatchRemap(writer, kernel, "FusedRSWgRemap", "fusedRSWgRemap",
+                               "fused-RS: tile from the dispatch index, PUSH units before RECV units",
+                               _fusedRSSelectUnit)

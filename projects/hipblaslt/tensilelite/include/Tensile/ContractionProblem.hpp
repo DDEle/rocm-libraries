@@ -1445,6 +1445,28 @@ namespace TensileLite
             m_a2aStagingKeep = keep;
         }
 
+        // AGGemm: B holds only this rank's N/W tokens.
+        void setAGGemmOwnB()
+        {
+            assert(m_world >= 1);
+            auto const&  b     = m_tensors[ContractionProblemGemm::TENSOR::B];
+            const size_t pos   = freeIndicesB().at(0).i;
+            auto         sizes = b.sizes();
+            const bool   tight
+                = TensorDescriptor("", b.dataType(), sizes.begin(), sizes.end()).strides()
+                  == b.strides();
+            sizes[pos] = m_freeSizesB.at(0) / m_world;
+            m_tensors[ContractionProblemGemm::TENSOR::B]
+                = tight ? TensorDescriptor(
+                      b.getName().c_str(), b.dataType(), sizes.begin(), sizes.end())
+                        : TensorDescriptor(b.getName().c_str(),
+                                           b.dataType(),
+                                           sizes.begin(),
+                                           sizes.end(),
+                                           b.strides().begin(),
+                                           b.strides().end());
+        }
+
         // GemmA2A: [W][N][extent/W] recv in D's type. A2AGemm: [N][extent] gathered B in B's type.
         // GemmRS: [W][N/W][M] in D's type. AGGemm: [W][N/W][K] in B's type.
         void setA2ABuf()

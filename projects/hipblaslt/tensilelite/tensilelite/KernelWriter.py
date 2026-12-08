@@ -3724,6 +3724,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
           if self.states.actualSummationLoops>1:
             module.add(self.openLoop(kernel, tensorParametersA, tensorParametersB, i))
         module.add(self.a2aSetupSegments(kernel, tensorParametersA, tensorParametersB))
+        module.add(self.agEnqueue(kernel, tensorParametersB))
+        module.add(self.agSetupBase(kernel, tensorParametersA, tensorParametersB))
         module.add(self.calculateLoopNumIter(kernel, tensorParametersA, tensorParametersB, self.states.unrollIdx))
 
       if deferInitC:
@@ -13325,6 +13327,14 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
   ##############################################################################
   @abc.abstractmethod
   def a2aSetupSegments(self, kernel, tPA, tPB):
+    return ""
+
+  @abc.abstractmethod
+  def agEnqueue(self, kernel, tPB):
+    return ""
+
+  @abc.abstractmethod
+  def agSetupBase(self, kernel, tPA, tPB):
     return ""
 
   @abc.abstractmethod

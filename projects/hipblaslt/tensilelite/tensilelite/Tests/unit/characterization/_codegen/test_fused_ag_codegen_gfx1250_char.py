@@ -9,6 +9,8 @@ import pytest
 
 import fused_rs_launch as L
 from config_harness import emit_kernels_from_config
+from tensilelite.Components.Signature import (
+    FUSED_A2A_AGGEMM_DONE_OFFSET, FUSED_A2A_COUNTER3_OFFSET, FUSED_A2A_CURSOR_BYTES, FUSED_A2A_MAX_RANKS)
 
 pytestmark = pytest.mark.unit
 
@@ -84,3 +86,49 @@ def test_fused_ag_gfx1250_wait_codegen():
 def test_fused_ag_gfx1250_cluster_wait_codegen():
     for base, src, _err in _emit(1, [2, 4]):
         _check(base, src, True)
+
+
+def _check_exit(base, src):
+    lines = src.splitlines()
+    where = f"Kernel {base!r}"
+    begin = _first(lines, lambda ln: "// fused-AG exit: begin" in ln)
+    end = _first(lines, lambda ln: ln.startswith("label_ag_exit_tally_end:"), begin)
+    drain = _first(lines, lambda ln: "// fused-AG drain: begin" in ln, end)
+    drain_end = _first(lines, lambda ln: ln.startswith("label_ag_drain_end:"), drain)
+    tail = next(ln for ln in lines[drain_end + 1:] if not ln.startswith("s_prefetch_inst"))
+    assert tail.startswith("s_endpgm"), f"{where}: drain end"
+
+    to_end = [i for i, ln in enumerate(lines) if "label_KernelEnd" in ln and not ln.startswith("label_KernelEnd:")]
+    assert to_end and min(to_end) > end, f"{where}: a branch to the kernel end precedes the tally"
+
+    one_rank = [ln.split("//")[0].strip() for ln in lines[begin:begin + 3]]
+    assert one_rank[1].startswith("s_cmp_eq_u32 s[sgprFusedNShard], s[sgprSizeJ]"), f"{where}: one-rank test"
+    assert one_rank[2] == "s_cbranch_scc1 label_ag_exit_tally_end", f"{where}: one-rank branch"
+    assert not any(ln.startswith(("s_load", "s_barrier", "s_store", "global_", "buffer_"))
+                   for ln in lines[begin:begin + 3]), f"{where}: one-rank path touches memory"
+    assert lines[drain + 1].startswith("s_cbranch_scc1 label_ag_drain_end"), f"{where}: unarmed drain branch"
+
+    tally = lines[begin:end]
+    inc = [ln for ln in tally if ln.startswith("global_atomic_inc_u32")]
+    assert len(inc) == 1 and f"offset:{FUSED_A2A_COUNTER3_OFFSET} " in inc[0], f"{where}: grid tally"
+    clears = [ln for ln in tally if ln.startswith("global_store_b128")]
+    offsets = [int(m.group(1)) if m else 0 for m in (re.search(r"offset:(\d+)", ln) for ln in clears)]
+    assert offsets == list(range(0, FUSED_A2A_CURSOR_BYTES, 16)), f"{where}: cursor clears {offsets}"
+    stores = [ln for ln in tally if ln.startswith("global_store_b32")]
+    assert len(stores) == 2 and "offset:" not in stores[0] and "sgprAGDrainFlagPtr" in stores[0], (
+        f"{where}: arrival bitmap store")
+    assert f"offset:{FUSED_A2A_AGGEMM_DONE_OFFSET} " in stores[1], f"{where}: done store"
+    assert any(f"s_mov_b32 exec_lo, {(1 << FUSED_A2A_MAX_RANKS) - 1}" in ln for ln in tally), f"{where}: arrival bitmap lanes"
+    polls = [ln for ln in lines[drain:drain_end] if ln.startswith("global_")]
+    assert len(polls) == 2 and all(f"offset:{FUSED_A2A_AGGEMM_DONE_OFFSET} " in ln for ln in polls), (
+        f"{where}: done poll and clear")
+
+
+def test_fused_ag_gfx1250_exit_codegen():
+    for base, src, _err in _emit(0, None):
+        _check_exit(base, src)
+
+
+def test_fused_ag_gfx1250_cluster_exit_codegen():
+    for base, src, _err in _emit(1, [2, 4]):
+        _check_exit(base, src)

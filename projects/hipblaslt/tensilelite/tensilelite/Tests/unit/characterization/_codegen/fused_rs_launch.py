@@ -105,6 +105,10 @@ ENQUEUE_END = "fused-AG enqueue: end"
 ENQUEUE_SGPRS = ("WorkGroup0", "WorkGroup1", "FusedAGSrc", "FusedTokenTiles", "FusedNShard")
 WAIT_BEGIN = "fused-AG wait: begin"
 WAIT_END = "fused-AG wait: end"
+EXIT_BEGIN = "fused-AG exit: begin"
+EXIT_END = "fused-AG exit: end"
+DRAIN_BEGIN = "fused-AG drain: begin"
+DRAIN_END = "fused-AG drain: end"
 
 
 def f32(b):
@@ -287,6 +291,7 @@ class Launch:
     drains: list = field(default_factory=list)          # rank
     passes: list = field(default_factory=list)          # (rank, wg, "PUSH"|"RECV")
     events: list = field(default_factory=list)          # (wave, "inv")
+    stores: list = field(default_factory=list)          # (rank, addr, value) of every global store
     log: list = field(default_factory=list)             # ("ready", rank, wg) | ("drain", rank, None)
     inv_pending: int = 0
     inv_done: int = 0
@@ -316,7 +321,7 @@ class World:
                                        ("wptr", self.rptr(r, j) + 8), ("doorbell", self.rptr(r, j) + 16)):
                         self.store64(ka + layout["peer_%d_%s" % (j, name)], addr)
                     self.read[(r, j)] = 0
-                self.store64(ka + layout["counter_ptr"], self.counters(r, slot))
+                self.store64(ka + layout["counter_ptr"], self.counters(r, 0 if ag_k else slot))
                 for name, value in (("FusedMyRank", r), ("FusedW", world), ("FusedDrain", drain),
                                     ("FusedAM", self.m), ("FusedNumCu", 256)):
                     self.mem[ka + layout[name]] = value
@@ -391,38 +396,61 @@ class World:
             assert self._step(None, rank, st, pc) == pc + 1, f"line {pc}: branch inside the remap"
         return {"s[sgpr%s]" % name: s[k.sreg("sgpr" + name)] for name in names}
 
-    def run_window(self, launch, rank, reg, window, seed=None, states=None, limit=_SPIN_LIMIT):
-        """Every wave of one work-group of `rank`, one after another, from line window[0] to window[1] of the
-        AGGemm kernel, from the remap's registers `reg`; the executed opcodes.  seed(wave, s, v) adds
-        registers; states collects the final state of each wave.  Fails unless EXEC is full on reaching the
-        last line."""
+    def run_window(self, launch, rank, reg, window, seed=None, states=None, limit=_SPIN_LIMIT, slot=0):
+        """Every wave of one work-group of `rank` on launch slot `slot`, one after another, from line
+        window[0] to window[1] of the AGGemm kernel, from the remap's registers `reg`; the executed
+        opcodes.  seed(wave, s, v) adds registers; states collects the final state of each wave.  Fails
+        unless EXEC is full on reaching the last line."""
         k = self.k
         ops = []
         for wave in range(k.waves):
             s = {k.sreg("sgpr" + name): reg["s[sgpr%s]" % name] for name in ENQUEUE_SGPRS}
             s[k.sreg("sgprSizeJ")], s[k.sreg("sgprStrideB1J")] = self.n, self.ag_k
-            for name, value in (("KernArgAddress", self.kernarg(rank)), ("FusedCounterPtr", self.counters(rank)),
-                                ("AddressB", self.b(rank))):
+            s[k.sreg("sgprNumWorkGroups0")], s[k.sreg("sgprNumWorkGroups1")] = self.n0, self.n1
+            for name, value in (("KernArgAddress", self.kernarg(rank, slot)),
+                                ("FusedCounterPtr", self.counters(rank)), ("AddressB", self.b(rank, slot))):
                 s[k.sreg("sgpr" + name)], s[k.sreg("sgpr" + name) + 1] = value & M32, value >> 32
             v = {k.sreg("vgprSerial"): [wave * LANES + i for i in range(LANES)]}
             if seed:
                 seed(wave, s, v)
             st = dict(s=s, v=v, scc=None, exec=M32, vcc=0, wave=wave, pending=[], busy={})
-            pc, steps = window[0], 0
-            while True:
-                steps += 1
-                if steps > limit:
-                    raise Hang(f"rank {rank} wave {wave}: {steps} instructions")
-                ins = k.decode(pc)
-                if ins:
-                    ops.append(ins[0])
-                if pc == window[1]:
-                    assert st["exec"] == M32, f"rank {rank} wave {wave}: EXEC {st['exec']:#x} at the exit"
-                    break
-                pc = self._step(launch, rank, st, pc)
+            for _ in self.walk(launch, rank, st, window, limit, ops):
+                pass
             if states is not None:
                 states.append(st)
         return ops
+
+    def walk(self, launch, rank, st, window, limit, ops):
+        """Generator: one wave from line window[0] to window[1], yielding on every taken backward branch."""
+        k = self.k
+        pc, steps = window[0], 0
+        while True:
+            steps += 1
+            if steps > limit:
+                raise Hang(f"rank {rank} wave {st['wave']}: {steps} instructions")
+            ins = k.decode(pc)
+            if ins:
+                ops.append(ins[0])
+            if pc == window[1]:
+                assert st["exec"] == M32, f"rank {rank} wave {st['wave']}: EXEC {st['exec']:#x} at the exit"
+                return
+            nxt = self._step(launch, rank, st, pc)
+            if nxt <= pc:
+                yield
+            pc = nxt
+
+    def exit_wg(self, launch, rank, reg, slot):
+        """Generator: every wave of one work-group through the exit tally, then through the drain wait,
+        yielding once in between and on every spin; returns the AGDrainMask of each wave after the tally."""
+        k = self.k
+        states = []
+        self.run_window(launch, rank, reg, k.window(EXIT_BEGIN, EXIT_END), states=states, slot=slot)
+        yield
+        drain, masks = k.window(DRAIN_BEGIN, DRAIN_END), []
+        for st in states:
+            masks.append(st["s"][k.sreg("sgprAGDrainMask")])
+            yield from self.walk(launch, rank, st, drain, _SPIN_LIMIT * 50, [])
+        return masks
 
     def work_groups(self, rank):
         """[(u, wg0, wg1, registers after the remap)] in dispatch order."""
@@ -608,9 +636,9 @@ class World:
                 ws(a[0], self.mem.get(addr + 4 * i, 0), i)
         elif op == "v_readfirstlane_b32":
             ws(a[0], rd(a[1], lanes[0] if lanes else 0))
-        elif op in ("v_cmp_ne_u32", "v_cmp_ge_u32", "v_cmp_gt_u32"):
+        elif op in ("v_cmp_ne_u32", "v_cmp_ge_u32", "v_cmp_gt_u32", "v_cmp_eq_u32"):
             cmp = {"v_cmp_ne_u32": lambda x, y: x != y, "v_cmp_ge_u32": lambda x, y: x >= y,
-                   "v_cmp_gt_u32": lambda x, y: x > y}[op]
+                   "v_cmp_gt_u32": lambda x, y: x > y, "v_cmp_eq_u32": lambda x, y: x == y}[op]
             mask = sum(1 << i for i in lanes if cmp(rd(a[1], i), rd(a[2], i)))
             if a[0][0] == "vcc_lo":
                 st["vcc"] = mask
@@ -706,6 +734,7 @@ class World:
             if store:
                 for d in range(a[1][2]):
                     self.mem[addr + 4 * d] = rd(a[1], i, d)
+                    launch.stores.append((rank, addr + 4 * d, self.mem[addr + 4 * d]))
             elif op == "global_load_b32":
                 if mods.get("scope") == "SCOPE_SYS":
                     self.polled.append(addr)

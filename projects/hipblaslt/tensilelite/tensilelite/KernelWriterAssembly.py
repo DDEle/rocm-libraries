@@ -85,8 +85,8 @@ from .Components.GlobalWriteBatch import GlobalWriteBatchWriter, emitFusedA2AGat
     emitFusedA2ADirectPrologue, emitFusedRSGate, emitFusedRSRecvWait, emitFusedAGBandWait, fusedA2ALoadFlagBase, fusedA2ALoadFlagBaseByRank, \
     fusedRSRecvAdds
 from .Components.Signature import FUSED_A2A_A2AGEMM_DONE_OFFSET, FUSED_A2A_A2AGEMM_FLAG_OFFSET, \
-    FUSED_A2A_CURSOR_BYTES, FUSED_A2A_DRAIN_SEND, FUSED_A2A_LINE_BYTES, FUSED_A2A_MAX_RANKS, \
-    PEER_GROUP_BYTES, fusedA2AKernArgLayout
+    FUSED_A2A_AGGEMM_DONE_OFFSET, FUSED_A2A_COUNTER3_OFFSET, FUSED_A2A_CURSOR_BYTES, \
+    FUSED_A2A_DRAIN_SEND, FUSED_A2A_LINE_BYTES, FUSED_A2A_MAX_RANKS, PEER_GROUP_BYTES, fusedA2AKernArgLayout
 from .Components.SdmaPacketEmitter import ATOMIC_PACKET_DWORDS, COPY_DW_DST, COPY_DW_SRC, \
     COPY_PACKET_DWORDS, SIGNAL_DW_ADDR, SdmaPacketEmitter
 from .Components.SdmaRingEmitter import CURSOR_PAIR_BYTES, OFF_bufPtr, OFF_flagPtr, OFF_queueBuf, \
@@ -11454,6 +11454,96 @@ class KernelWriterAssembly(KernelWriter):
     self.vgprPool.checkIn(vVal)
     self.vgprPool.checkIn(vOff)
 
+  def a2aWaveZeroGate(self, kernel, module, tmp, toLabel):
+    module.add(SBarrier(comment="every wave passed its last flag wait"))
+    module.add(VReadfirstlaneB32(dst=sgpr(tmp), src=vgpr("Serial"), comment="wave's first thread"))
+    module.add(SCmpGeU32(src0=sgpr(tmp), src1=kernel["WavefrontSize"], comment="wave index != 0?"))
+    module.add(SCBranchSCC1(labelName=toLabel, comment="wave 0 tallies"))
+
+  def agExitTally(self, kernel):
+    """Count this work-group into the grid tally. The grid's last work-group clears the SDMA
+    cursors and the arrival bitmap, sets done[myRank] in every peer's flag block and arms
+    agDrainWait.
+
+    AGDrainMask aliases FusedAGSrc: 0, or the peers to wait for. AGDrainFlagPtr aliases
+    FusedCounterPtr: this rank's flagPtr once armed.
+    """
+    module = Module("agExitTally")
+    if kernel["ProblemType"]["FusedA2A"] != "AGGemm":
+      return module
+    assert kernel["WavefrontSize"] == 32 and not self.states.asmCaps["HasSAtomic"], "AGGemm exit is gfx1250 wave32"
+    layout    = fusedA2AKernArgLayout()
+    fusedBase = self.states.fusedA2AKernArgBase
+    nToken    = self.sizeRef(kernel["ProblemType"]["Index01B"])
+    endLbl    = Label(self.labels.getNameInc("ag_exit_tally_end"), "fused-AG exit: end")
+    toEnd     = endLbl.getLabelName()
+
+    module.add(RegSet("s", "sgprAGDrainMask", self.sgprs["FusedAGSrc"]))
+    module.add(RegSet("s", "sgprAGDrainFlagPtr", self.sgprs["FusedCounterPtr"]))
+    module.add(SMovB32(dst=sgpr("AGDrainMask"), src=0, comment="fused-AG exit: begin"))
+    module.add(SCmpEQU32(src0=sgpr("FusedNShard"), src1=nToken, comment="one rank?"))
+    module.add(SCBranchSCC1(labelName=toEnd, comment="no peers"))
+
+    rankW = self.sgprPool.checkOutAligned(2, 2, tag="agExit_rankW", preventOverflow=False)
+    rank, world = rankW, rankW + 1
+    tmp   = self.sgprPool.checkOut(1, tag="agExit_tmp", preventOverflow=False)
+    limit = self.sgprPool.checkOut(1, tag="agExit_limit", preventOverflow=False)
+    old   = self.sgprPool.checkOut(1, tag="agExit_old", preventOverflow=False)
+    module.add(SLoadB64(dst=sgpr(rankW, 2), base=sgpr("KernArgAddress", 2),
+                        soffset=hex(fusedBase + layout["FusedMyRank"]), comment="myRank, W"))
+    module.add(SWaitCnt(kmcnt=0, comment="wait myRank, W"))
+    self.a2aWaveZeroGate(kernel, module, tmp, toEnd)
+
+    module.add(SMulI32(dst=sgpr(limit), src0=sgpr("NumWorkGroups0"), src1=sgpr("NumWorkGroups1"),
+                       comment="work-groups of the grid"))
+    module.add(SSubU32(dst=sgpr(limit), src0=sgpr(limit), src1=1, comment="wrap value"))
+    module.add(SMovB32(dst=sgpr(old), src=sgpr(limit), comment="DATA = wrap value"))
+    self.a2aCounterInc(kernel, module, old, self.sgprs["FusedCounterPtr"], None, FUSED_A2A_COUNTER3_OFFSET,
+                       "old = atomic_inc(grid tally), wrap at DATA, return pre-op", "wait the grid tally return")
+    module.add(SCmpLgU32(src0=sgpr(old), src1=sgpr(limit), comment="not the last work-group?"))
+    module.add(SCBranchSCC1(labelName=toEnd, comment="done"))
+
+    module.addComment1("AG: the grid's last work-group")
+    vOff  = self.vgprPool.checkOut(1, tag="agExit_offset")
+    vData = self.vgprPool.checkOut(1, tag="agExit_data")
+    SdmaRingEmitter.emitClearCursors(module, self, "FusedCounterPtr", FUSED_A2A_CURSOR_BYTES)
+    self.a2aLoadFlagPtr(module, sgpr("AGDrainFlagPtr", 2), tmp, rank, "my peer group offset", "my")
+    module.add(VLShiftLeftB32(dst=vgpr(vOff), shiftHex=2, src=vgpr("Serial"), comment="lane * 4"))
+    module.add(VMovB32(dst=vgpr(vData), src=0))
+    module.add(self.a2aExecMov(kernel)(dst=EXEC(), src=(1 << FUSED_A2A_MAX_RANKS) - 1,
+                                       comment="one lane per arrival word"))
+    module.add(GlobalStoreB32(vaddr=vgpr(vOff), src=vgpr(vData), saddr=sgpr("AGDrainFlagPtr", 2),
+                              modifier=self.a2aSysModifier(0, True),
+                              comment="arrival word = 0 (system scope)"))
+    module.add(SBfmB32(dst=sgpr("AGDrainMask"), src0=sgpr(world), src1=0, comment="(1 << W) - 1"))
+    module.add(SLShiftLeftB32(dst=sgpr(tmp), src=1, shiftHex=sgpr(rank), comment="1 << myRank"))
+    module.add(SAndN2B32(dst=sgpr("AGDrainMask"), src0=sgpr("AGDrainMask"), src1=sgpr(tmp),
+                         comment="peers to wait for"))
+    peerIdx = old
+    ptr     = self.sgprPool.checkOutAligned(2, 2, tag="agExit_ptr", preventOverflow=False)
+    self.a2aPublishDone(kernel, module, rank, world, peerIdx, ptr, tmp, vOff, vData,
+                        FUSED_A2A_AGGEMM_DONE_OFFSET)
+    self.vgprPool.checkIn(vData)
+    self.vgprPool.checkIn(vOff)
+    for reg in (ptr, old, limit, tmp, rankW):
+      self.sgprPool.checkIn(reg)
+    module.add(endLbl)
+    return module
+
+  def agDrainWait(self, kernel):
+    """If agExitTally armed it, spin until every peer's done slot is set, then clear it."""
+    module = Module("agDrainWait")
+    if kernel["ProblemType"]["FusedA2A"] != "AGGemm":
+      return module
+    endLbl = Label(self.labels.getNameInc("ag_drain_end"), "fused-AG drain: end")
+    module.add(SCmpEQU32(src0=sgpr("AGDrainMask"), src1=0, comment="fused-AG drain: begin"))
+    module.add(SCBranchSCC1(labelName=endLbl.getLabelName(), comment="not armed"))
+    module.add(self.a2aExecMov(kernel)(dst=EXEC(), src=sgpr("AGDrainMask", self.states.laneSGPRCount),
+                                       comment="lane s polls done[s]"))
+    self.a2aSpinDone(kernel, module, "AGDrainFlagPtr", FUSED_A2A_AGGEMM_DONE_OFFSET)
+    module.add(endLbl)
+    return module
+
   def a2aExitTally(self, kernel):
     """Count this work-group out of its token block, and the token block out of the
     grid. The grid's last work-group clears the flag block and the SDMA cursors and,
@@ -11463,6 +11553,8 @@ class KernelWriterAssembly(KernelWriter):
     myRank and A2ADrainFlagPtr = this rank's flagPtr.
     """
     module = Module("a2aExitTally")
+    if kernel["ProblemType"]["FusedA2A"] == "AGGemm":
+      return self.agExitTally(kernel)
     if kernel["ProblemType"]["FusedA2A"] != "A2AGemm":
       return module
     layout  = fusedA2AKernArgLayout()
@@ -11481,15 +11573,12 @@ class KernelWriterAssembly(KernelWriter):
     module.add(SWaitCnt(kmcnt=0, comment="wait FusedMyRank"))
     module.add(SCmpEQU32(src0=sgpr("A2AW"), src1=1, comment="W == 1?"))
     module.add(SCBranchSCC1(labelName=endLbl.getLabelName(), comment="no flags, no peers"))
-    module.add(SBarrier(comment="every wave passed its last flag wait"))
 
     flagBytes = self.sgprPool.checkOut(1, tag="a2aExitTally_flagBytes", preventOverflow=False)
     tmp       = self.sgprPool.checkOut(1, tag="a2aExitTally_tmp", preventOverflow=False)
     old       = self.sgprPool.checkOut(1, tag="a2aExitTally_old", preventOverflow=False)
     ptr       = self.sgprPool.checkOutAligned(2, 2, tag="a2aExitTally_ptr", preventOverflow=False)
-    module.add(VReadfirstlaneB32(dst=sgpr(tmp), src=vgpr("Serial"), comment="wave's first thread"))
-    module.add(SCmpGeU32(src0=sgpr(tmp), src1=ww, comment="wave index != 0?"))
-    module.add(SCBranchSCC1(labelName=endLbl.getLabelName(), comment="wave 0 tallies"))
+    self.a2aWaveZeroGate(kernel, module, tmp, endLbl.getLabelName())
 
     module.add(self.a2aFlagBlockBytes(kernel, flagBytes, "A2AW"))
     module.add(SAddU32(dst=sgpr(ptr), src0=sgpr("FusedCounterPtr"), src1=sgpr(flagBytes),
@@ -11557,6 +11646,8 @@ class KernelWriterAssembly(KernelWriter):
   def a2aDrainSendWait(self, kernel):
     """If a2aExitTally armed it, spin until every peer's done slot is set, then clear it."""
     module = Module("a2aDrainSendWait")
+    if kernel["ProblemType"]["FusedA2A"] == "AGGemm":
+      return self.agDrainWait(kernel)
     if kernel["ProblemType"]["FusedA2A"] != "A2AGemm":
       return module
     endLbl  = Label(self.labels.getNameInc("a2a_drain_send_end"), "")

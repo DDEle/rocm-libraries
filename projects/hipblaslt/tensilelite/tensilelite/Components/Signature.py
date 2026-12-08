@@ -90,6 +90,11 @@ FUSED_A2A_A2AGEMM_FLAG_OFFSET = FUSED_A2A_CURSOR_BYTES
 # FusedA2A=A2AGemm layout of a peer's flagPtr block: done[src] is set once rank src
 # has finished reading this rank's B.
 FUSED_A2A_A2AGEMM_DONE_OFFSET = 0
+# FusedA2A=AGGemm layout of a peer's flagPtr block: done[src] is set once rank src has
+# pulled this rank's B; the arrival bitmap occupies [0, 4 * FUSED_A2A_MAX_RANKS).
+FUSED_A2A_AGGEMM_DONE_OFFSET = 32
+assert FUSED_A2A_AGGEMM_DONE_OFFSET >= FUSED_A2A_MAX_RANKS * 4
+assert FUSED_A2A_AGGEMM_DONE_OFFSET + FUSED_A2A_MAX_RANKS * 4 <= FUSED_A2A_OUTBOUND_OFFSET
 FUSED_A2A_DRAIN_RECV = 1
 FUSED_A2A_DRAIN_SEND = 2
 

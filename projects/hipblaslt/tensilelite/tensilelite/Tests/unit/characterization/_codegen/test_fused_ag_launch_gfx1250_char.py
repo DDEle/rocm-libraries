@@ -12,6 +12,8 @@ import pytest
 
 import fused_rs_launch as L
 from config_harness import emit_kernels_from_config
+from tensilelite.Components.Signature import (
+    FUSED_A2A_AGGEMM_DONE_OFFSET, FUSED_A2A_COUNTER3_OFFSET, FUSED_A2A_CURSOR_BYTES, FUSED_A2A_MAX_RANKS)
 
 pytestmark = pytest.mark.unit
 
@@ -193,3 +195,92 @@ def test_fused_ag_gfx1250_wait_matches_enqueue():
 def test_fused_ag_gfx1250_cluster_wait_matches_enqueue():
     for base, src, _err in _emit(1, [2, 4]):
         _check_wait(base, src, 2, 4)
+
+
+_LAUNCHES = 3
+_LATE_PERIOD = 40
+_FLAG_WORDS = FUSED_A2A_AGGEMM_DONE_OFFSET // 4 + FUSED_A2A_MAX_RANKS
+_CURSOR_WORDS = range(0, FUSED_A2A_CURSOR_BYTES, 4)
+
+
+def _exit_scenario(kernel, world, r_units, seg_bands, late, channels=2):
+    """_LAUNCHES back-to-back launches on every rank, launch n on flag channel n % channels, rank `late`
+    taking a scheduling turn every _LATE_PERIOD rounds; each launch ends with the checks of its rank."""
+    machine = L.World(kernel, world, r_units, seg_bands, 3, ag_k=_K)
+    enqueue = kernel.window(L.ENQUEUE_BEGIN, L.ENQUEUE_END)
+    launch, published = L.Launch(), set()
+
+    def stream(rank):
+        peers = [q for q in range(world) if q != rank]
+        regs = [machine.remap(rank, wg0, wg1, L.ENQUEUE_SGPRS)
+                for wg1 in range(machine.n1) for wg0 in range(machine.n0)]
+        first = (0, rank * seg_bands * kernel.ck)
+        enqueuer = next(r for r in regs if (r["s[sgprWorkGroup0]"], r["s[sgprWorkGroup1]"]) == first)
+        for n in range(_LAUNCHES):
+            slot = n % channels
+            where = f"rank {rank} launch {n}"
+            machine.run_window(launch, rank, enqueuer, enqueue, slot=slot)
+            yield
+            flags, counters = machine.flags(rank, slot), machine.counters(rank)
+            assert all(machine.mem.get(flags + 4 * s, 0) == (1 << seg_bands) - 1 for s in peers), (
+                f"{where}: arrival bitmap before the exit")
+            gens = [machine.exit_wg(launch, rank, reg, slot) for reg in regs]
+            tallied = []
+            for i in reversed(range(len(gens))) if n % 2 else range(len(gens)):
+                before = len(launch.stores)
+                next(gens[i])
+                if len(launch.stores) > before:
+                    tallied.append(launch.stores[before:])
+                    published.add((rank, n))
+                yield
+            assert len(tallied) == 1, f"{where}: {len(tallied)} work-groups did the exit work"
+            expected = {(counters + 4 * w, 0) for w in range(len(_CURSOR_WORDS))}
+            expected |= {(flags + 4 * s, 0) for s in range(FUSED_A2A_MAX_RANKS)}
+            expected |= {(machine.flags(q, slot) + FUSED_A2A_AGGEMM_DONE_OFFSET + 4 * rank, 1) for q in peers}
+            assert {(a, v) for _r, a, v in tallied[0]} == expected, f"{where}: exit stores"
+            live, armed = list(gens), []
+            while live:
+                for g in list(live):
+                    try:
+                        next(g)
+                    except StopIteration as stop:
+                        live.remove(g)
+                        armed += [m for m in stop.value if m]
+                yield
+            assert armed == [sum(1 << q for q in peers)], f"{where}: drain masks {armed}"
+            assert all((q, n) in published for q in peers), f"{where}: exit completed before every peer published"
+            assert not any(machine.mem.get(flags + 4 * i, 0) for i in range(_FLAG_WORDS)), f"{where}: flag block"
+            assert not any(machine.mem.get(counters + o, 0)
+                           for o in (*_CURSOR_WORDS, FUSED_A2A_COUNTER3_OFFSET)), f"{where}: counters"
+
+    live, rounds = {r: stream(r) for r in range(world)}, 0
+    while live:
+        rounds += 1
+        if rounds > L._SPIN_LIMIT * _LATE_PERIOD:
+            raise L.Hang(f"ranks {sorted(live)} still running")
+        for r, g in list(live.items()):
+            if rounds % (_LATE_PERIOD if r == late else 1) == 0:
+                try:
+                    next(g)
+                except StopIteration:
+                    del live[r]
+        machine.pump(launch)
+
+
+def _check_exit(src, cs, ck):
+    kernel = L.Kernel(src, (cs, ck), gated=False)
+    for world, r_units, seg_bands in _WAIT_CASES:
+        for late in (0, world - 1):
+            _exit_scenario(kernel, world, r_units, seg_bands, late)
+    with pytest.raises((L.Hang, AssertionError), match="still running|flag block|counters"):
+        _exit_scenario(kernel, 2, 1, 3, 1, channels=1)
+
+
+def test_fused_ag_gfx1250_back_to_back_exit():
+    for _base, src, _err in _emit(0, None):
+        _check_exit(src, 1, 1)
+
+
+def test_fused_ag_gfx1250_cluster_back_to_back_exit():
+    for _base, src, _err in _emit(1, [2, 4]):
+        _check_exit(src, 2, 4)

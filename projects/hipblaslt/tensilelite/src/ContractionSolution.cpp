@@ -5148,6 +5148,9 @@ namespace TensileLite
         if(problemType.fusedA2A == FusedA2A::AGGemm
            && problem.batchMode() == ContractionProblemGemm::BATCHMODE::POINTER_ARRAY)
             throw std::runtime_error("[fused-a2a] AGGemm does not support pointer-array batches.");
+        if(problemType.fusedA2A == FusedA2A::AGGemm
+           && inputs.fusedA2ADrain != (FUSED_A2A_DRAIN_RECV | FUSED_A2A_DRAIN_SEND))
+            throw std::runtime_error("[fused-a2a] AGGemm requires drain-recv and drain-send.");
         calculateAutoGSU(problem, &hardware);
         if(Debug::Instance().printWinningKernelName())
             std::cout << "Running kernel: " << this->KernelName()

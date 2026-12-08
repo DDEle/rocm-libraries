@@ -201,6 +201,30 @@ TEST(FusedA2AProblem, SolveRejectsAGGemmPointerArrayBatch)
     }
 }
 
+TEST(FusedA2AProblem, SolveRejectsAGGemmWithoutBothDrainBits)
+{
+    auto problem = fusedProblem(3072, 512, 3072, 1, 2048);
+    problem.setFusedA2A(FusedA2A::AGGemm);
+    ContractionSolution solution;
+    AMDGPU              gpu;
+
+    solution.problemType.fusedA2A = FusedA2A::AGGemm;
+    for(uint32_t drain : {0u, FUSED_A2A_DRAIN_RECV, FUSED_A2A_DRAIN_SEND})
+    {
+        ContractionInputs inputs;
+        inputs.fusedA2ADrain = drain;
+        try
+        {
+            solution.solve(problem, inputs, gpu);
+            FAIL() << "solve did not throw for drain " << drain;
+        }
+        catch(std::runtime_error const& e)
+        {
+            EXPECT_NE(std::string(e.what()).find("drain"), std::string::npos) << e.what();
+        }
+    }
+}
+
 namespace
 {
     template <typename T>

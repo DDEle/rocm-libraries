@@ -22,6 +22,7 @@
 
 
 from ..ExecutionPolicy import isPersistent
+from ..SolutionStructs.Problem import isFusedPush
 from rocisa.code import Module, Label, ValueSet
 from rocisa.instruction import SSendMsgRtnB32
 from rocisa.container import vgpr, sgpr, SMEMModifiers, replaceHolder, EXEC,\
@@ -46,7 +47,7 @@ def clusterRemapEnabled(kernel):
     cs, ck = kernel["ClusterDim"]
     return (clusterEnabled(kernel["ClusterDim"]) and kernel["ClusterAIDMapping"] != -1
             and not isPersistent(kernel) and not len(kernel["SpaceFillingAlgo"])
-            and kernel["ProblemType"]["FusedA2A"] != "GemmA2A"
+            and not isFusedPush(kernel["ProblemType"])
             and not cs & (cs - 1) and not ck & (ck - 1))
 
 def scalarUInt24DivideAndRemainderPair(qReg, dReg, divReg, rReg, tmpVgprRes, wavewidth, doRemainder=True, doQuotient=True):

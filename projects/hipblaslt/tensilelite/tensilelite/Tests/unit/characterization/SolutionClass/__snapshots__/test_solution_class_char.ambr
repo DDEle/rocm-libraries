@@ -118,6 +118,7 @@
       'ExtraMiLatencyLeft',
       'ForceDisableShadowInit',
       'ForceUnrollSubIter',
+      'FusedRSWait',
       'GlobalReadPerMfma',
       'GlobalReadVectorWidthA',
       'GlobalReadVectorWidthB',

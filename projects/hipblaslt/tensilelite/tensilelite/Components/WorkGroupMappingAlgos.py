@@ -22,6 +22,7 @@
 
 
 from ..ExecutionPolicy import isPersistent
+from ..SolutionStructs.Problem import isFusedPush
 from rocisa.code import Module, Label, ValueSet
 from rocisa.instruction import SSendMsgRtnB32
 from rocisa.container import vgpr, sgpr, SMEMModifiers, replaceHolder, EXEC,\
@@ -433,7 +434,7 @@ def ClusterAIDRemap(writer, kernel, sgprWGM):
     start = kernel["ClusterAIDMapping"]
     cs, ck = kernel["ClusterDim"]
     if start == -1 or isPersistent(kernel) or cs & (cs - 1) or ck & (ck - 1) \
-            or kernel["ProblemType"]["FusedA2A"] == "GemmA2A":
+            or isFusedPush(kernel["ProblemType"]):
         return module
     numXCC, xccPerAID = 8, 4
     log2cs, log2ck = int(log2(cs)), int(log2(ck))

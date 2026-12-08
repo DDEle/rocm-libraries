@@ -335,6 +335,48 @@ def fusedRSBandBit(module, dst, bandS, rankS):
   module.add(SSubU32(dst=sgpr(dst), src0=sgpr(bandS), src1=sgpr(dst), comment="fused-RS: band in the segment"))
   module.add(SBfmB32(dst=sgpr(dst), src0=1, src1=sgpr(dst), comment="fused-RS: band bit"))
 
+def fusedRSWaitBand(module, kw, flagBase, tmp, prepare, labels, barrierComment,
+                    backEdge=None, retryLabel=None, exitLabel=None):
+  """Wave 0 polls the flag block at flagBase until the lanes of EXEC have the bit returned by prepare,
+  invalidates to system scope and reads the flags again; every wave passes a barrier.
+
+  Args:
+    tmp:        SGPR scratch of the wave 0 test; prepare may reuse it.
+    prepare:    prepare(module) sets EXEC and returns the SGPR holding the wanted bit.
+    labels:     (poll, arrived, sync) Labels.
+    backEdge:   backEdge(module) is emitted after the back-off, before the branch to poll.
+    retryLabel: placed before the back-off; a failed re-read branches to it instead of poll.
+    exitLabel:  placed before the EXEC restore.
+  """
+  pollLabel, arrivedLabel, syncLabel = labels
+  module.add(VReadfirstlaneB32(dst=sgpr(tmp), src=vgpr("Serial"), comment="fused-RS: wave 0 polls"))
+  module.add(SCmpEQU32(src0=sgpr(tmp), src1=0, comment="fused-RS: wave 0?"))
+  module.add(SCBranchSCC0(labelName=syncLabel.getLabelName(), comment="fused-RS: other waves -> barrier"))
+  want = prepare(module)
+  vOff = kw.vgprPool.checkOut(1, tag="fusedRS_recvPollOff")
+  vVal = kw.vgprPool.checkOut(1, tag="fusedRS_recvPollVal")
+  module.add(pollLabel)
+  fusedRSFlagPoll(module, flagBase, vOff, vVal, "fused-RS RECV: poll flag[lane]", want, bits=True)
+  module.add(SCBranchVCCZ(labelName=arrivedLabel.getLabelName(), comment="fused-RS: every source arrived"))
+  if retryLabel is not None:
+    module.add(retryLabel)
+  module.add(SSleep(simm16=FUSED_RS_POLL_SLEEP, comment="fused-RS: back off between polls"))
+  if backEdge is not None:
+    backEdge(module)
+  module.add(SBranch(labelName=pollLabel.getLabelName(), comment="fused-RS: poll again"))
+  module.add(arrivedLabel)
+  module.add(GlobalInv(scope=CacheScope.SCOPE_SYS, comment="fused-RS RECV: acquire the receive slots"))
+  fusedRSFlagPoll(module, flagBase, vOff, vVal, "fused-RS RECV: reload flag[lane] after global_inv", want, bits=True)
+  module.add(SCBranchVCCNZ(labelName=(retryLabel or pollLabel).getLabelName(),
+                           comment="fused-RS: a source is still sending"))
+  kw.vgprPool.checkIn(vVal)
+  kw.vgprPool.checkIn(vOff)
+  if exitLabel is not None:
+    module.add(exitLabel)
+  module.add(SMovB32(dst=EXEC(), src=-1, comment="fused-RS: full exec"))
+  module.add(syncLabel)
+  module.add(SBarrier(comment=barrierComment))
+
 def emitFusedRSRecvWait(module, kw):
   """FusedA2A=GemmRS FusedRSWait 1 RECV wait, once before a store code tree. A RECV work-group
   (FusedRSDst < 0) loads FusedMyRank, FusedW and FusedRSRecvDelta = peer_<myRank>_bufPtr - AddressD -
@@ -374,29 +416,12 @@ def emitFusedRSRecvWait(module, kw):
   module.add(SCmpEQU32(src0=sgpr(rankW + 1), src1=1, comment="fused-RS: W == 1?"))
   module.add(SCBranchSCC1(labelName=endLabel.getLabelName(), comment="fused-RS: W == 1 -> nothing to receive"))
 
-  module.add(VReadfirstlaneB32(dst=sgpr(tmp), src=vgpr("Serial"), comment="fused-RS: wave 0 polls"))
-  module.add(SCmpEQU32(src0=sgpr(tmp), src1=0, comment="fused-RS: wave 0?"))
-  module.add(SCBranchSCC0(labelName=syncLabel.getLabelName(), comment="fused-RS: other waves -> barrier"))
-  fusedRSOtherSourcesExec(module, tmp, rankW)
-  want = tmp
-  fusedRSBandBit(module, want, fusedRSBand(module, tmp + 1, kw.states.kernel["ClusterDim"][1]), rankW)
-  vOff = kw.vgprPool.checkOut(1, tag="fusedRS_recvPollOff")
-  vVal = kw.vgprPool.checkOut(1, tag="fusedRS_recvPollVal")
-  module.add(pollLabel)
-  fusedRSFlagPoll(module, flagBase, vOff, vVal, "fused-RS RECV: poll flag[lane]", want, bits=True)
-  module.add(SCBranchVCCZ(labelName=arrivedLabel.getLabelName(), comment="fused-RS: every source arrived"))
-  module.add(SSleep(simm16=FUSED_RS_POLL_SLEEP, comment="fused-RS: back off between polls"))
-  module.add(SBranch(labelName=pollLabel.getLabelName(), comment="fused-RS: poll again"))
-  module.add(arrivedLabel)
-  module.add(GlobalInv(scope=CacheScope.SCOPE_SYS, comment="fused-RS RECV: acquire the receive slots"))
-  # No separate wait for global_inv; the reload's s_wait_loadcnt retires it.
-  fusedRSFlagPoll(module, flagBase, vOff, vVal, "fused-RS RECV: reload flag[lane] after global_inv", want, bits=True)
-  module.add(SCBranchVCCNZ(labelName=pollLabel.getLabelName(), comment="fused-RS: a source is still sending"))
-  kw.vgprPool.checkIn(vVal)
-  kw.vgprPool.checkIn(vOff)
-  module.add(SMovB32(dst=EXEC(), src=-1, comment="fused-RS: full exec"))
-  module.add(syncLabel)
-  module.add(SBarrier(comment="fused-RS SDMA handshake sync: receive slots arrived"))
+  def prepare(m):
+    fusedRSOtherSourcesExec(m, tmp, rankW)
+    fusedRSBandBit(m, tmp, fusedRSBand(m, tmp + 1, kw.states.kernel["ClusterDim"][1]), rankW)
+    return tmp
+  fusedRSWaitBand(module, kw, flagBase, tmp, prepare, (pollLabel, arrivedLabel, syncLabel),
+                  "fused-RS SDMA handshake sync: receive slots arrived")
   module.add(endLabel)
   kw.sgprPool.checkIn(tmp)
   kw.sgprPool.checkIn(flagBase)

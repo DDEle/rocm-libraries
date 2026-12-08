@@ -556,17 +556,17 @@ class SdmaRingEmitter:
         module.add(VAddCCOU32(dst=vgpr(dstV + 1), dst1=VCC(), src0=0, src1=vgpr(queueBufV + 1),
                               src2=VCC(), comment="ring address hi"))
 
-    def emitStorePacketV(self, module, addrV, packetV, numDwords, firstDword=0):
+    def emitStorePacketV(self, module, addrV, packetV, numDwords, firstDword=0, byteOffset=0):
         """Store packet dwords [firstDword, numDwords) from packetV (4-aligned)
-        at addrV, per active lane. The caller separates the last store from any
-        VALU write of packetV by SNop(1)."""
+        at addrV + byteOffset, per active lane. The caller separates the last
+        store from any VALU write of packetV by SNop(1)."""
         i = firstDword
         while i < numDwords:
             width = 4 if numDwords - i >= 4 else 1
             op = GlobalStoreB128 if width == 4 else GlobalStoreB32
             module.add(op(vaddr=vgpr(addrV, 2), src=vgpr(packetV + i, width),
                           saddr=vgpr("off", 1, False, False, True),
-                          modifier=self.sysModifier(self.gfx1250, i * 4),
+                          modifier=self.sysModifier(self.gfx1250, byteOffset + i * 4),
                           comment="ring[addr + %d] = packet dword%s"
                                   % (i, "" if width == 1 else "s %d..%d" % (i, i + width - 1))))
             i += width

@@ -288,6 +288,12 @@ class _SetupNewTilePapTdmWriter:
     def a2aSetupSegments(self, kernel, tpa, tpb):
         return self._module("a2aSetupSegments")
 
+    def agEnqueue(self, kernel, tpb):
+        return self._module("agEnqueue")
+
+    def agSetupBase(self, kernel, tpa, tpb):
+        return self._module("agSetupBase")
+
     def localReadInitPointers(self, kernel, tpa, tpb):
         return self._module("localReadInitPointers_%s" % tpb["tensorChar"])
 

@@ -179,10 +179,21 @@ namespace TensileLite
                    gemm != nullptr && gemm->fusedA2A() == FusedA2A::A2AGemm)
                     interleaveA2AGemmReferences(*gemm);
 
+                m_agRefProblem.reset();
+                if(auto const* gemm = dynamic_cast<ContractionProblemGemm const*>(problem);
+                   gemm != nullptr && gemm->fusedA2A() == FusedA2A::AGGemm)
+                {
+                    m_agShards.clear();
+                    for(auto const& ref : m_referenceInputs)
+                        m_agShards.push_back(dynamic_cast<ContractionInputs const&>(*ref).b);
+                    agGemmRequireDistinctShards(*gemm, m_agShards);
+                    buildAGGemmReferences(*gemm);
+                }
+
                 {
                     ScopedTimer timer("cpu_reference_gemm");
                     for(size_t d = 0; d < m_referenceInputs.size(); d++)
-                        SolveCPU(deviceProblem(d), m_referenceInputs[d].get(), m_elementsToValidate);
+                        SolveCPU(referenceProblem(d), m_referenceInputs[d].get(), m_elementsToValidate);
                 }
 
                 if(auto const* gemm = dynamic_cast<ContractionProblemGemm const*>(problem);
@@ -238,6 +249,22 @@ namespace TensileLite
             return m_split ? m_split->sliceProblem(m_problem, card) : m_problem;
         }
 
+        ContractionProblem* ReferenceValidator::referenceProblem(size_t card) const
+        {
+            return m_agRefProblem ? &*m_agRefProblem : deviceProblem(card);
+        }
+
+        void ReferenceValidator::buildAGGemmReferences(ContractionProblemGemm const& problem)
+        {
+            ScopedTimer timer("cpu_reference_ag_gemm");
+            agGemmFullB(problem, m_agShards, m_agFullB);
+            m_agRefProblem.emplace(agGemmReferenceProblem(problem));
+            for(auto const& ref : m_referenceInputs)
+                dynamic_cast<ContractionInputs&>(*ref).b = m_agFullB.data();
+            if(m_elementsToValidate != 0)
+                agGemmReferences(problem, m_agShards, m_referenceRecvs);
+        }
+
         void ReferenceValidator::preSolution(ContractionSolution* const solution)
         {
             m_validatedSolution = false;
@@ -256,10 +283,20 @@ namespace TensileLite
                 // solution (it is registered before this listener; inputEpoch() throws if not).
                 // The reference only needs recomputing if that actually rewrote them. The epoch
                 // is the single source of truth for that; do not re-derive it from arch/format.
+                bool agRebuilt = false;
+                if(gemm->fusedA2A() == FusedA2A::AGGemm)
+                    for(size_t d = 0; d < m_devices->size(); d++)
+                        if((*m_devices)[d]->dataInit->inputEpoch(solution)
+                           != m_referenceInputEpoch[d])
+                        {
+                            buildAGGemmReferences(*gemm);
+                            agRebuilt = true;
+                            break;
+                        }
                 for(size_t d = 0; d < m_devices->size(); d++)
                 {
                     auto const epoch = (*m_devices)[d]->dataInit->inputEpoch(solution);
-                    if(epoch == m_referenceInputEpoch[d])
+                    if(!agRebuilt && epoch == m_referenceInputEpoch[d])
                     {
                         if(m_verifyReferenceReuse)
                             verifyReferenceReuse(d);
@@ -275,7 +312,7 @@ namespace TensileLite
 
                     ScopedTimer         timer("cpu_reference_gemm_per_solution_inputs_changed");
                     PerSolutionRefScope perSolutionScope(PerSolutionRefKind::InputsChanged);
-                    SolveCPU(deviceProblem(d), m_referenceInputs[d].get(), m_elementsToValidate);
+                    SolveCPU(referenceProblem(d), m_referenceInputs[d].get(), m_elementsToValidate);
                 }
             }
         }
@@ -296,7 +333,7 @@ namespace TensileLite
                 ScopedTimer         timer("cpu_reference_gemm_per_solution_inputs_unchanged");
                 PerSolutionRefScope perSolutionScope(PerSolutionRefKind::InputsUnchanged);
                 SolveCPU(
-                    deviceProblem(device), m_referenceInputs[device].get(), m_elementsToValidate);
+                    referenceProblem(device), m_referenceInputs[device].get(), m_elementsToValidate);
             }
 
             if(std::memcmp(reused.data(), ref->d, bytes) != 0)
@@ -473,6 +510,7 @@ namespace TensileLite
                             = dynamic_cast<ContractionProblemGemm const&>(*m_problem);
                         void const* ref = m_fusedA2A == FusedA2A::GemmA2A
                                                   || m_fusedA2A == FusedA2A::GemmRS
+                                                  || m_fusedA2A == FusedA2A::AGGemm
                                               ? m_referenceRecvs[d].data()
                                           : problem.a2aStagingKeep() ? m_a2aGemmB[d].data()
                                                                      : nullptr;
@@ -594,6 +632,79 @@ namespace TensileLite
             for(auto const& ref : m_referenceInputs)
                 golden.push_back(dynamic_cast<ContractionInputs const&>(*ref).d);
             return golden;
+        }
+
+        static size_t agGemmCheckedSegmentBytes(ContractionProblemGemm const&   problem,
+                                                std::vector<void const*> const& shards)
+        {
+            auto const&  b = problem.b();
+            const size_t W = shards.size();
+            const size_t N = problem.freeSizeB(0);
+            const size_t K = problem.boundSize(0);
+            if(b.dataType() != rocisa::DataType::BFloat16)
+                throw std::runtime_error("[fused-a2a] the AGGemm reference needs a BF16 B.");
+            if(problem.batchSize(0) != 1)
+                throw std::runtime_error(concatenate(
+                    "[fused-a2a] the AGGemm reference needs batch 1, got ", problem.batchSize(0)));
+            if(W != problem.world() || W == 0 || N % W != 0)
+                throw std::runtime_error(concatenate("[fused-a2a] ",
+                                                     W,
+                                                     " shards do not match world=",
+                                                     problem.world(),
+                                                     " and N=",
+                                                     N));
+            const size_t segBytes = (N / W) * K * b.elementBytes();
+            if(b.strides()[problem.freeIndicesB().at(0).i] != K
+               || b.totalAllocatedBytes() != segBytes)
+                throw std::runtime_error(
+                    "[fused-a2a] the AGGemm reference needs B packed along K and holding N/W tokens.");
+            return segBytes;
+        }
+
+        void agGemmRequireDistinctShards(ContractionProblemGemm const&   problem,
+                                         std::vector<void const*> const& shards)
+        {
+            const size_t segBytes = agGemmCheckedSegmentBytes(problem, shards);
+            for(size_t s = 0; s < shards.size(); s++)
+                for(size_t t = s + 1; t < shards.size(); t++)
+                    if(std::memcmp(shards[s], shards[t], segBytes) == 0)
+                        throw std::runtime_error(concatenate(
+                            "[fused-a2a] AGGemm ranks ",
+                            s,
+                            " and ",
+                            t,
+                            " hold identical B; the validation needs distinct per-rank B."));
+        }
+
+        ContractionProblemGemm agGemmReferenceProblem(ContractionProblemGemm const& problem)
+        {
+            auto ref = problem;
+            ref.setWorld(1);
+            ref.setAGGemmOwnB();
+            return ref;
+        }
+
+        void agGemmFullB(ContractionProblemGemm const&   problem,
+                         std::vector<void const*> const& shards,
+                         std::vector<uint8_t>&           full)
+        {
+            const size_t segBytes = agGemmCheckedSegmentBytes(problem, shards);
+            full.resize(shards.size() * segBytes);
+            for(size_t s = 0; s < shards.size(); s++)
+                std::memcpy(full.data() + s * segBytes, shards[s], segBytes);
+        }
+
+        void agGemmReferences(ContractionProblemGemm const&      problem,
+                              std::vector<void const*> const&    shards,
+                              std::vector<std::vector<uint8_t>>& recvs)
+        {
+            const size_t segBytes = agGemmCheckedSegmentBytes(problem, shards);
+            const size_t W        = shards.size();
+            recvs.assign(W, std::vector<uint8_t>(W * segBytes));
+            for(size_t d = 0; d < W; d++)
+                for(size_t s = 0; s < W; s++)
+                    if(s != d)
+                        std::memcpy(recvs[d].data() + s * segBytes, shards[s], segBytes);
         }
 
         void gemmRSReducedReferences(ContractionProblemGemm const&          problem,

@@ -18,6 +18,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -149,10 +150,11 @@ TEST(FusedA2AProblem, SolveRejectsAMismatchedFusedMode)
     EXPECT_THROW(solution.solve(fused, inputs, gpu), std::runtime_error);
 }
 
-TEST(FusedA2AProblem, SolveRejectsAGGemmWithMoreThanOneRank)
+TEST(FusedA2AProblem, SolveRejectsAGGemmPointerArrayBatch)
 {
-    auto problem = fusedProblem(3072, 512, 3072, 2, 2048);
+    auto problem = fusedProblem(3072, 512, 3072, 1, 2048);
     problem.setFusedA2A(FusedA2A::AGGemm);
+    problem.setBatchMode(ContractionProblemGemm::BATCHMODE::POINTER_ARRAY);
     ContractionSolution solution;
     ContractionInputs   inputs;
     AMDGPU              gpu;
@@ -165,7 +167,31 @@ TEST(FusedA2AProblem, SolveRejectsAGGemmWithMoreThanOneRank)
     }
     catch(std::runtime_error const& e)
     {
-        EXPECT_NE(std::string(e.what()).find("world > 1"), std::string::npos) << e.what();
+        EXPECT_NE(std::string(e.what()).find("pointer-array"), std::string::npos) << e.what();
+    }
+}
+
+TEST(FusedA2AProblem, SolveRejectsAGGemmWithoutBothDrainBits)
+{
+    auto problem = fusedProblem(3072, 512, 3072, 1, 2048);
+    problem.setFusedA2A(FusedA2A::AGGemm);
+    ContractionSolution solution;
+    AMDGPU              gpu;
+
+    solution.problemType.fusedA2A = FusedA2A::AGGemm;
+    for(uint32_t drain : {0u, FUSED_A2A_DRAIN_RECV, FUSED_A2A_DRAIN_SEND})
+    {
+        ContractionInputs inputs;
+        inputs.fusedA2ADrain = drain;
+        try
+        {
+            solution.solve(problem, inputs, gpu);
+            FAIL() << "solve did not throw for drain " << drain;
+        }
+        catch(std::runtime_error const& e)
+        {
+            EXPECT_NE(std::string(e.what()).find("drain"), std::string::npos) << e.what();
+        }
     }
 }
 
@@ -411,6 +437,85 @@ TEST(FusedA2AClientProblemFactory, GemmRSExtentIsMAndNDividesByWorld)
     EXPECT_EQ(gemmAt(factory, 0).fusedA2AExtent(), 3072);
 }
 
+// factoryArgs uses problem-size {3072, 512, 1, 2048}, so N is 512 and K is 2048.
+TEST(FusedA2AClientProblemFactory, AGGemmRejectsExtentOtherThanNAndIndivisibleN)
+{
+    for(auto const& c : std::vector<std::pair<int, int>>{{2, 2048}, {2, 0}, {2, 1024}, {3, 512}})
+    {
+        auto args = factoryArgs(true, 1);
+        setOption(args, "fused-a2a", FusedA2A::AGGemm);
+        setOption(args, "world", std::vector<int>{c.first});
+        setOption(args, "fused-a2a-extent", std::vector<int>{c.second});
+        EXPECT_THROW(Client::ClientProblemFactory{args}, std::invalid_argument)
+            << c.first << " " << c.second;
+    }
+}
+
+TEST(FusedA2AClientProblemFactory, AGGemmExtentDefaultsToN)
+{
+    auto args = factoryArgs(true, 1);
+    setOption(args, "fused-a2a", FusedA2A::AGGemm);
+    setOption(args, "world", std::vector<int>{2});
+    Client::ClientProblemFactory factory(args);
+    ASSERT_EQ(factory.problems().size(), 1u);
+    EXPECT_EQ(gemmAt(factory, 0).fusedA2AExtent(), 512);
+}
+
+TEST(FusedA2AClientProblemFactory, AGGemmBHoldsOwnTokensAndGatherBufferAllOfThem)
+{
+    Client::ClientProblemFactory plain(factoryArgs(false, 1));
+    auto const                   fullB = gemmAt(plain, 0).b().sizes();
+    for(int world : {1, 4})
+    {
+        auto args = factoryArgs(true, 1);
+        setOption(args, "fused-a2a", FusedA2A::AGGemm);
+        setOption(args, "world", std::vector<int>{world});
+        Client::ClientProblemFactory factory(args);
+        auto const&                  p = gemmAt(factory, 0);
+
+        auto expectB = fullB;
+        for(auto& size : expectB)
+            if(size == 512)
+                size = 512 / world;
+        EXPECT_EQ(p.b().sizes(), expectB) << world;
+
+        size_t const segN = 512 / world;
+        auto const&  g    = p.tensors()[ContractionProblemGemm::TENSOR::A2A_BUF];
+        EXPECT_EQ(g.dataType(), p.b().dataType());
+        EXPECT_EQ(g.sizes(), (std::vector<size_t>{2048, segN, size_t(world)})) << world;
+        EXPECT_EQ(g.strides(), (std::vector<size_t>{1, 2048, 2048 * segN})) << world;
+    }
+}
+
+TEST(FusedA2AClientProblemFactory, AGGemmSolutionCheckAcceptsAnyRank)
+{
+    for(int world : {1, 2, 4})
+    {
+        SCOPED_TRACE(world);
+        ContractionSolution solution;
+        solution.sizeMapping.macroTile.y = 128;
+        AMDGPU gpu;
+        auto   args = factoryArgs(true, 1);
+        setOption(args, "fused-a2a", FusedA2A::AGGemm);
+        setOption(args, "world", std::vector<int>{world});
+        Client::ClientProblemFactory factory(args);
+        EXPECT_NO_THROW(Client::checkFusedA2ASolution(
+            *factory.problems().at(0), solution, gpu, static_cast<size_t>(world)));
+    }
+}
+
+TEST(FusedA2AClientProblemFactory, AGGemmKeepsPaddedBStrides)
+{
+    auto args = factoryArgs(true, 1);
+    setOption(args, "fused-a2a", FusedA2A::AGGemm);
+    setOption(args, "world", std::vector<int>{4});
+    setOption(args, "b-strides", std::vector<std::vector<size_t>>{{1, 4096, 4096 * 512}});
+    Client::ClientProblemFactory factory(args);
+    auto const&                  b = gemmAt(factory, 0).b();
+    EXPECT_EQ(b.sizes(), (std::vector<size_t>{2048, 128, 1}));
+    EXPECT_EQ(b.strides(), (std::vector<size_t>{1, 4096, 4096 * 512}));
+}
+
 namespace
 {
     using Predicates::Contraction::GemmRSShape;
@@ -572,6 +677,140 @@ TEST(AGGemmShape, SetA2ABufGathersBsSegmentsInBsType)
     }
 }
 
+namespace
+{
+    constexpr size_t agK = 2048;
+    constexpr size_t agN = 12;
+
+    ContractionProblemGemm agOwnBProblem(uint32_t world)
+    {
+        auto p = agProblem(64, agN, world);
+        p.setAGGemmOwnB();
+        p.setA2ABuf();
+        return p;
+    }
+
+    std::vector<std::vector<uint16_t>> agShardData(ContractionProblemGemm const& p, size_t world)
+    {
+        std::vector<std::vector<uint16_t>> shards(
+            world, std::vector<uint16_t>(p.b().totalAllocatedElements()));
+        for(size_t r = 0; r < world; r++)
+            for(size_t i = 0; i < shards[r].size(); i++)
+                shards[r][i] = uint16_t(r * 4099 + i * 7);
+        return shards;
+    }
+
+    std::vector<void const*> pointersTo(std::vector<std::vector<uint16_t>> const& shards)
+    {
+        std::vector<void const*> ptrs;
+        for(auto const& shard : shards)
+            ptrs.push_back(shard.data());
+        return ptrs;
+    }
+}
+
+TEST(AGGemmReference, FullBConcatenatesTheRanksShardsAlongN)
+{
+    for(uint32_t world : {2u, 4u})
+    {
+        SCOPED_TRACE(world);
+        auto const         p        = agOwnBProblem(world);
+        auto const         shards   = agShardData(p, world);
+        size_t const       segBytes = agK * (agN / world) * sizeof(uint16_t);
+        std::vector<uint8_t> full;
+        Client::agGemmFullB(p, pointersTo(shards), full);
+        ASSERT_EQ(full.size(), agK * agN * sizeof(uint16_t));
+        for(size_t s = 0; s < world; s++)
+            EXPECT_EQ(std::memcmp(full.data() + s * segBytes, shards[s].data(), segBytes), 0) << s;
+
+        std::vector<std::vector<uint8_t>> recvs;
+        Client::agGemmReferences(p, pointersTo(shards), recvs);
+        ASSERT_EQ(recvs.size(), world);
+        std::vector<uint8_t> zeros(segBytes);
+        for(size_t d = 0; d < world; d++)
+        {
+            ASSERT_EQ(recvs[d].size(), world * segBytes) << d;
+            for(size_t s = 0; s < world; s++)
+                EXPECT_EQ(std::memcmp(recvs[d].data() + s * segBytes,
+                                      s == d ? static_cast<void const*>(zeros.data())
+                                             : static_cast<void const*>(shards[s].data()),
+                                      segBytes),
+                          0)
+                    << d << " " << s;
+        }
+    }
+}
+
+TEST(AGGemmReference, RejectsNonBf16NonPackedAndIdenticalShards)
+{
+    constexpr uint32_t world = 2;
+    size_t const       segN  = agN / world;
+    auto const         good  = agOwnBProblem(world);
+    auto const         data  = agShardData(good, world);
+    std::vector<uint8_t> full;
+    std::vector<std::vector<uint8_t>> recvs;
+    EXPECT_NO_THROW(Client::agGemmFullB(good, pointersTo(data), full));
+
+    auto notBf16 = good;
+    notBf16.resetTensor(ContractionProblemGemm::TENSOR::B,
+                        rocisa::DataType::Half,
+                        {agK, segN, 1},
+                        {1, agK, agK * segN});
+    EXPECT_THROW(Client::agGemmFullB(notBf16, pointersTo(data), full), std::runtime_error);
+    EXPECT_THROW(Client::agGemmReferences(notBf16, pointersTo(data), recvs), std::runtime_error);
+
+    auto padded = good;
+    padded.resetTensor(ContractionProblemGemm::TENSOR::B,
+                       rocisa::DataType::BFloat16,
+                       {agK, segN, 1},
+                       {1, agK + 8, (agK + 8) * segN});
+    EXPECT_THROW(Client::agGemmFullB(padded, pointersTo(data), full), std::runtime_error);
+    EXPECT_THROW(Client::agGemmReferences(padded, pointersTo(data), recvs), std::runtime_error);
+
+    EXPECT_NO_THROW(Client::agGemmRequireDistinctShards(good, pointersTo(data)));
+    std::vector<std::vector<uint16_t>> same{data[0], data[0]};
+    EXPECT_THROW(Client::agGemmRequireDistinctShards(good, pointersTo(same)), std::runtime_error);
+    std::vector<std::vector<uint16_t>> lateDiff{data[0], data[0]};
+    lateDiff[1].back() ^= 1;
+    EXPECT_NO_THROW(Client::agGemmRequireDistinctShards(good, pointersTo(lateDiff)));
+
+    std::vector<std::vector<uint16_t>> one{data[0]};
+    EXPECT_THROW(Client::agGemmFullB(good, pointersTo(one), full), std::runtime_error);
+}
+
+TEST(AGGemmReference, ReferenceProblemHoldsFullB)
+{
+    auto const plain = fusedProblem(64, agN, 64, 1, agN);
+    for(uint32_t world : {2u, 4u})
+    {
+        SCOPED_TRACE(world);
+        auto const p = agOwnBProblem(world);
+        EXPECT_EQ(p.b().totalAllocatedElements(), agK * agN / world);
+
+        auto const ref = Client::agGemmReferenceProblem(p);
+        EXPECT_EQ(ref.world(), 1u);
+        EXPECT_EQ(ref.b().sizes(), plain.b().sizes());
+        EXPECT_EQ(ref.b().totalAllocatedElements(), agK * agN);
+    }
+}
+
+TEST(AGGemmReference, OneRankReferenceIsItsOwnBAndAnEmptyGatherBuffer)
+{
+    auto const p      = agOwnBProblem(1);
+    auto const shards = agShardData(p, 1);
+    size_t const bytes = agK * agN * sizeof(uint16_t);
+
+    std::vector<uint8_t> full;
+    Client::agGemmFullB(p, pointersTo(shards), full);
+    ASSERT_EQ(full.size(), bytes);
+    EXPECT_EQ(std::memcmp(full.data(), shards[0].data(), bytes), 0);
+
+    std::vector<std::vector<uint8_t>> recvs;
+    Client::agGemmReferences(p, pointersTo(shards), recvs);
+    ASSERT_EQ(recvs.size(), 1u);
+    EXPECT_EQ(recvs[0], std::vector<uint8_t>(bytes));
+}
+
 TEST(GemmRSReference, OwnSegmentIsRoundedOnce)
 {
     // M = 8, N = 4, world 2: rank 0 owns tokens 0-1, rank 1 tokens 2-3.
@@ -639,4 +878,43 @@ TEST(GemmRSCommBuffers, Poison)
     EXPECT_FALSE(Client::GemmRSRecvPoison(*rs4, none, false).enabled());
     EXPECT_FALSE(Client::GemmRSRecvPoison(*problemOf(FusedA2A::GemmRS, 1), none, true).enabled());
     EXPECT_FALSE(Client::GemmRSRecvPoison(*problemOf(FusedA2A::GemmA2A, 2), none, true).enabled());
+}
+
+TEST(AGGemmCommBuffers, Poison)
+{
+    auto problemOf = [](int world) {
+        auto args = factoryArgs(true, 1);
+        setOption(args, "fused-a2a", FusedA2A::AGGemm);
+        setOption(args, "world", std::vector<int>{world});
+        return Client::ClientProblemFactory(args).problems().at(0);
+    };
+    for(int world : {2, 4, 8})
+    {
+        auto const   p      = problemOf(world);
+        auto const&  gather = dynamic_cast<ContractionProblemGemm const&>(*p)
+                                 .tensors()[ContractionProblemGemm::TENSOR::A2A_BUF];
+        size_t const segBytes = 2048 * (512 / world) * 2;
+        EXPECT_EQ(gather.strides()[2] * gather.elementBytes(), segBytes) << world;
+        EXPECT_EQ(gather.totalAllocatedBytes(), segBytes * world) << world;
+    }
+    // 1 slot, next validation after launch 3: launches 0 to 2 have their slot reused.
+    EXPECT_TRUE(Client::gemmRSSlotReusedBefore(2, 1, 4, 1));
+    EXPECT_FALSE(Client::gemmRSSlotReusedBefore(3, 1, 4, 1));
+    EXPECT_EQ(Client::gemmRSPoisonMinSlots(FusedA2A::AGGemm), 1u);
+    EXPECT_EQ(Client::gemmRSPoisonMinSlots(FusedA2A::GemmRS), 2u);
+
+    std::vector<std::shared_ptr<Client::DeviceContext>> none;
+    EXPECT_TRUE(Client::GemmRSRecvPoison(*problemOf(2), none, true).enabled());
+    EXPECT_FALSE(Client::GemmRSRecvPoison(*problemOf(2), none, false).enabled());
+    EXPECT_FALSE(Client::GemmRSRecvPoison(*problemOf(1), none, true).enabled());
+}
+
+TEST(GemmRSRotatingSlots, AGGemmNeedsNoSecondSlot)
+{
+    auto const rs = rsProblem(8192, 16384, 4);
+    auto       ag = rs;
+    ag.setFusedA2A(FusedA2A::AGGemm);
+    EXPECT_EQ(Client::fusedRotatingSlots(rs, 1, 0, 1, 1), 2u);
+    EXPECT_EQ(Client::fusedRotatingSlots(ag, 1, 0, 1, 1), 1u);
+    EXPECT_NO_THROW(Client::checkFusedRotatingSlots(ag, 1, 1, 0, 1, 1));
 }

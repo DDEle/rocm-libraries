@@ -59,6 +59,12 @@ BenchmarkProblems:
           - Exact: {sizes: [3072, 1024, 1, 2048], world: 1}
           - Exact: {sizes: [3072, 2048, 1, 2048], world: 1}
           - Exact: {sizes: [4608, 4096, 1, 8192], world: 1}
+          - Exact: {sizes: [3072, 1024, 1, 2048], world: 2}
+          - Exact: {sizes: [3072, 4096, 1, 2048], world: 2}
+          - Exact: {sizes: [512, 16384, 1, 1024], world: 2}
+          - Exact: {sizes: [3072, 2048, 1, 2048], world: 4}
+          - Exact: {sizes: [3072, 4096, 1, 2048], world: 4}
+          - Exact: {sizes: [8192, 16384, 1, 2048], world: 4}
     - # BenchmarkProblemSizeGroup
       InitialSolutionParameters:
       BenchmarkCommonParameters:
@@ -94,3 +100,9 @@ BenchmarkProblems:
           - Exact: {sizes: [3072, 1024, 1, 2048], world: 1}
           - Exact: {sizes: [3072, 2048, 1, 2048], world: 1}
           - Exact: {sizes: [4096, 4096, 1, 8192], world: 1}
+          - Exact: {sizes: [3072, 2048, 1, 2048], world: 2}
+          - Exact: {sizes: [3072, 4096, 1, 2048], world: 2}
+          - Exact: {sizes: [1024, 32768, 1, 1024], world: 2}
+          - Exact: {sizes: [3072, 4096, 1, 2048], world: 4}
+          - Exact: {sizes: [4096, 8192, 1, 2048], world: 4}
+          - Exact: {sizes: [8192, 16384, 1, 2048], world: 4}

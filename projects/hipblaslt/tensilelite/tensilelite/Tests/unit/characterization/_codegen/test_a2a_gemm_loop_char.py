@@ -19,10 +19,12 @@ no read limit but B's fixed Srd+2 window, and count the work-group out after the
 enqueuer's lanes stop at the group start, and a2aBatchSpan, run on a grid of
 shapes, leaves the batch, the group's first block and the first gathered segment
 in the A2A registers. The enqueuer's group seed and group loop head, run on a grid
-of batches, visit each queue's peer groups in order, and the own-block pass's
-visit its one group. The staging buffer is addressed by source rank along K, rows K
-apart, on both the enqueue and the segment switch, and the grid's last work-group waits for the
-own-block copies before it clears the flags.
+of batches, visit each queue's peer groups in order. The staging buffer is addressed
+by source rank along K, rows K apart, on both the enqueue and the segment switch.
+Both work-group decode paths branch a work-group past the tile grid, before the
+work-group remap, into a block that ends the kernel, writes no named register and
+emits no SMEM atomic, LDS, buffer or barrier instruction, ahead of the AddressB
+pre-pad; run on a grid of shapes, its waves' rows partition the token rows.
 """
 
 import functools
@@ -30,11 +32,12 @@ import itertools
 import math
 import os
 import re
+import struct
 
 import pytest
 
 from config_harness import assert_assembles, assert_no_sgpr_hazards, emit_kernels_from_config
-from tensilelite.Components.Signature import fusedA2AKernArgLayout
+from tensilelite.Components.Signature import FUSED_A2A_TAIL_COPY_BYTES, fusedA2AKernArgLayout
 
 pytestmark = pytest.mark.unit
 
@@ -57,6 +60,10 @@ _ULSGRO = re.compile(r"\.amdhsa_kernel \S*_ULSGRO(\d+)_")
 _USI = re.compile(r"\.amdhsa_kernel \S*_USI(\d+)_")
 _DEPTHU = re.compile(r"\.amdhsa_kernel \S*_MT\d+x\d+x(\d+)_")
 _PEER_GROUPS = re.compile(r"\.amdhsa_kernel \S*_AAPG(\d+)_")
+_KERNARG_HPP = os.path.normpath(
+    os.path.join(os.path.dirname(__file__), *[os.pardir] * 5, "include", "Tensile", "FusedA2AKernArg.hpp"))
+_TAIL = re.compile(r"^/\* A2A: tail work-groups copy this rank's own block of B \*/\n(.*?)"
+                   r"^label_a2a_tail_copy_skip(?:_\d+)?:\n\n/\* remap wg from 1D", re.M | re.S)
 _GROUPS = list(range(10))
 _LIMIT = 24
 
@@ -115,6 +122,8 @@ _SALU = {
     "s_max_u32": lambda a, b, c: (max(a, b), a > b),
     "s_max_i32": lambda a, b, c: (max(_i32(a), _i32(b)), _i32(a) > _i32(b)),
     "s_cselect_b32": lambda a, b, c: (a if c else b, c),
+    "s_lshl_b32": lambda a, b, c: (a << b, (a << b) & 0xFFFFFFFF != 0),
+    "s_lshr_b32": lambda a, b, c: (a >> b, a >> b != 0),
 }
 _SCMPS = {
     "s_cmp_eq_u32": lambda a, b: a == b,
@@ -126,6 +135,11 @@ _OPS = {
     "v_rcp_f64": lambda a: 1.0 / a,
     "v_mul_f64": lambda a, b: a * b,
     "v_cvt_u32_f64": int,
+    "v_cvt_f32_u32": lambda a: _f32(float(a)),
+    "v_rcp_iflag_f32": lambda a: _f32(1.0 / a),
+    "v_mul_f32": lambda a, b: _f32(_f32_of(a) * _f32_of(b)),
+    "v_cvt_u32_f32": int,
+    "v_mul_hi_u32": lambda a, b: (a * b) >> 32,
     "v_mul_lo_u32": lambda a, b: a * b,
     "v_sub_u32": lambda a, b: a - b,
     "v_add_u32": lambda a, b: a + b,
@@ -133,6 +147,15 @@ _OPS = {
     "v_mov_b32": lambda a: a,
     "s_mov_b32": lambda a: a,
 }
+
+
+def _f32(x):
+    return struct.unpack("<f", struct.pack("<f", x))[0]
+
+
+def _f32_of(x):
+    """An f32 operand: an int is its bit pattern."""
+    return struct.unpack("<f", struct.pack("<I", x))[0] if isinstance(x, int) else x
 
 
 def _i32(x):
@@ -184,7 +207,7 @@ def _run(insts, regs):
             assert scc is not None or op not in ("s_subb_u32", "s_cselect_b32"), f"{op} before SCC is set"
             v, scc = _SALU[op](*vals, scc)
             regs[args[0]] = v & 0xFFFFFFFF
-        elif op != "s_nop" and (op != "v_add_u32" or lane):
+        elif op != "s_nop" and (op not in ("v_add_u32", "v_sub_u32") or lane):
             v = _OPS[op](*vals)
             regs[args[0]] = v & 0xFFFFFFFF if isinstance(v, int) else v
             for key in [k for k in regs if k.startswith(args[0] + "@")]:
@@ -313,7 +336,7 @@ def test_a2a_gemm_gfx950_emits_assembly(group):
         assert rows and bounds == rows, \
             f"Kernel {base!r}: lanes bounded by {bounds}, not the group starts {rows}"
         assert len(re.findall(r"^s_mul_i32 \S+, \S+, s\[sgprStrideB1J\] +// destination column = source rank \* k_local$",
-                              src, re.M)) == 2, f"Kernel {base!r}: not one s- and one myRank-indexed COPY destination"
+                              src, re.M)) == 1, f"Kernel {base!r}: not one s-indexed COPY destination"
         dstRows = re.findall(r"^v_mul_lo_u32 \S+, \S+, s\[sgprSizesSum\+0\] +// token row \* K lo$", src, re.M)
         srcRows = re.findall(r"^v_mul_lo_u32 \S+, \S+, \S+ +// token row \* ldb lo$", src, re.M)
         assert dstRows and len(dstRows) == len(srcRows), f"Kernel {base!r}: COPY destination rows not K apart"
@@ -323,9 +346,26 @@ def test_a2a_gemm_gfx950_emits_assembly(group):
             assert re.search(r"^s_cmp_eq_u32 s\[sgprA2AShardCounter\], \S+ +// leaving the local segment\?\n"
                              r"^s_cselect_b32 (s\d+), \1, 0\b", switch, re.M), \
                 f"Kernel {base!r}: segment switch moves B's offsets on every switch"
-        assert src.count("label_a2a_own_copy_spin:") == 1 and \
-            src.index("label_a2a_own_copy_spin:") < src.index("// flag = 0 (system scope)"), \
-            f"Kernel {base!r}: the own-block copy wait does not precede the flag clear"
+        tails = _TAIL.findall(src)
+        assert len(tails) == 2, f"Kernel {base!r}: {len(tails)} tail copies before a work-group remap"
+        for tail in tails:
+            lines = tail.splitlines()
+            assert re.match(r"s_mul_i32 (s\d+), s\[sgprNumWorkGroups0\], s\[sgprNumWorkGroups1\] .*\n"
+                            r"s_cmp_lt_u32 s\[sgprWorkGroup0\], \1 .*\n"
+                            r"s_cbranch_scc1 label_a2a_tail_copy_skip", tail), \
+                f"Kernel {base!r}: tail copy entry {lines[:3]}"
+            assert re.fullmatch(r"label_a2a_tail_copy_exit(?:_\d+)?:", lines[-2]) and \
+                lines[-1].startswith("s_endpgm"), f"Kernel {base!r}: tail copy ends with {lines[-2:]}"
+            named = [line for line in lines if re.match(r"\w+ [sv]\[(?:sgpr|vgpr)", line)
+                     and not line.startswith(("s_cmp_", "s_load_"))]
+            assert not named, f"Kernel {base!r}: tail copy writes {named}"
+            foreign = [line for line in lines if re.match(r"(s_atomic|ds_|buffer_|s_barrier)", line)
+                       or "FusedCounterPtr" in line]
+            assert not foreign, f"Kernel {base!r}: tail copy emits {foreign}"
+            assert "pre-pad to make room" not in src[:src.index(tail)], \
+                f"Kernel {base!r}: tail copy reads a pre-padded AddressB"
+            assert re.search(rf"^s_mov_b32 s\d+, {FUSED_A2A_TAIL_COPY_BYTES}$", tail, re.M), \
+                f"Kernel {base!r}: tail copy does not split by FUSED_A2A_TAIL_COPY_BYTES"
         assert src.count("label_a2a_drain_send_end:") == 1 and \
             re.search(r"^label_a2a_drain_send_end:\n^s_endpgm\b", src, re.M), \
             f"Kernel {base!r}: drain-send wait does not end the kernel"
@@ -362,10 +402,8 @@ def test_a2a_gemm_gfx950_group_walk():
         seeds = list(re.finditer(r"// wrap s once at W *\n(.*?// NG -> lane 1 *)$", src, re.M | re.S))
         walks = list(re.finditer(r"^[^\n]*// blocks left on this queue *$.*?// first block of this group *$",
                                  src, re.M | re.S))
-        assert len(seeds) == len(walks) == 2, f"Kernel {base!r}: {len(seeds)} seeds, {len(walks)} walks"
-        # The peer pass, then the own-block pass as a single group.
-        for passCap, seed, walk in zip((cap, 1), seeds, walks):
-            _check_group_walk(passCap, base, src, seed, walk)
+        assert len(seeds) == len(walks) == 1, f"Kernel {base!r}: {len(seeds)} seeds, {len(walks)} walks"
+        _check_group_walk(cap, base, src, seeds[0], walks[0])
 
 
 def _check_group_walk(cap, base, src, seed, walk):
@@ -395,6 +433,45 @@ def _check_group_walk(cap, base, src, seed, walk):
                 order = [g for g in itertools.chain(range(i, -1, -1), range(W - 2, i, -1)) if g < len(sizes)]
                 assert got == [(starts[g], sizes[g]) for g in order], \
                     f"Kernel {base!r}: W={W} n={n} queue {i} places (first, count) {got}"
+
+
+def test_a2a_gemm_tail_copy_bytes_twin():
+    with open(_KERNARG_HPP) as f:
+        [value] = re.findall(r"^\s*constexpr size_t\s+FUSED_A2A_TAIL_COPY_BYTES\s*=\s*(\d+);", f.read(), re.M)
+    assert int(value) == FUSED_A2A_TAIL_COPY_BYTES
+
+
+def test_a2a_gemm_gfx950_tail_rows():
+    layout = fusedA2AKernArgLayout()
+    for _cap, base, src in _peer_group_kernels():
+        for tail in _TAIL.findall(src):
+            loads = sorted((int(off, 0), reg) for reg, off in
+                           re.findall(r"^s_load_dword (s\d+), \S+, (0x\w+)$", tail, re.M))
+            assert [off - loads[0][0] for off, _ in loads] == \
+                [0, layout["FusedW"] - layout["FusedMyRank"], layout["FusedDrain"] - layout["FusedMyRank"]]
+            wReg = loads[1][1]
+            tReg = re.search(r"^s_sub_u32 (s\d+), s\[sgprWorkGroup0\], \1 +// tail index t$", tail, re.M).group(1)
+            hiReg = re.search(r"^s_min_u32 (s\d+), \1, s\[sgprSizeJ\] +// row end$", tail, re.M).group(1)
+            numWaves = int(re.search(r"^s_add_u32 (s\d+), \1, (\d+) +// the wave's next row$", tail, re.M).group(2))
+            body = tail[tail.index("\n", tail.index("// no")) + 1:tail.index("// no row for this wave?")]
+            insts = _insts(body.rpartition("\n")[0])
+            for W, kLocal, N in itertools.product(range(2, 9), (4, 8, 1000, 4096, 32768, 100000),
+                                                  (1, 3, 64, 2048, 3000)):
+                rows = max(1, FUSED_A2A_TAIL_COPY_BYTES // (2 * kLocal))
+                tailWGs = -(-N // rows)
+                seen = []
+                for t in sorted({0, 1, tailWGs // 2, tailWGs - 1} & set(range(tailWGs))) \
+                        if tailWGs > 8 else range(tailWGs):
+                    for wave in range(numWaves):
+                        regs = _run(insts, {tReg: t, wReg: W, "s[sgprSizesSum+0]": W * kLocal,
+                                            "s[sgprSizeJ]": N, "v[vgprSerial]": wave * 64})
+                        lo, hi = t * rows + wave, min(N, (t + 1) * rows)
+                        assert (regs[tReg], regs[hiReg]) == (lo, hi), \
+                            f"Kernel {base!r}: W={W} k_local={kLocal} N={N} t={t} wave={wave}"
+                        seen += range(lo, hi, numWaves)
+                if tailWGs <= 8:
+                    assert sorted(seen) == list(range(N)), \
+                        f"Kernel {base!r}: W={W} k_local={kLocal} N={N} rows copied {sorted(seen)}"
 
 
 @pytest.mark.parametrize("group", _GROUPS)

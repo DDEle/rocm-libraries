@@ -70,6 +70,23 @@ namespace
         return kA2AGemmBlockBound * int64_t(world);
     }
 
+    // {tokens, K per rank} of the staging-keep problems: the shape above, a row
+    // count the tail work-groups do not divide, one row per tail work-group, and
+    // fewer rows than a work-group has waves.
+    struct A2AGemmShape
+    {
+        int64_t tokens;
+        int64_t blockBound;
+    };
+    constexpr A2AGemmShape kStagingKeepShapes[]
+        = {{kA2AGemmTokens, kA2AGemmBlockBound}, {640, 384}, {128, 40960}, {2, 512}};
+
+    int64_t env_or(const char* name, int64_t fallback)
+    {
+        const char* v = std::getenv(name);
+        return v ? std::atoll(v) : fallback;
+    }
+
     uint32_t rank_child_launches()
     {
         if(const char* v = std::getenv("A2A_LAUNCHES"))
@@ -88,8 +105,8 @@ namespace
         if(collective == Collective::A2AGemm)
         {
             arg.M[0]       = kA2AGemmFeatures;
-            arg.N[0]       = kA2AGemmTokens;
-            arg.K[0]       = a2a_gemm_bound_for_world(env.world);
+            arg.N[0]       = env_or("A2A_TOKENS", kA2AGemmTokens);
+            arg.K[0]       = env_or("A2A_BLOCK_BOUND", kA2AGemmBlockBound) * int64_t(env.world);
             arg.a2a_extent = arg.K[0];
             arg.a2a_world  = uint8_t(env.world);
             arg.beta       = 2.0;
@@ -265,6 +282,17 @@ TEST(FusedA2AWorldShape_smoke, EveryWorldFrom2To8FitsTheA2AGemmShape)
     EXPECT_EQ(a2a_gemm_bound_for_world(2), 1024);
 }
 
+TEST(FusedA2AWorldShape_smoke, EveryStagingKeepShapeIsALegalA2AGemmProblem)
+{
+    for(const A2AGemmShape& shape : kStagingKeepShapes)
+    {
+        const int64_t rowBytes = shape.blockBound * int64_t(sizeof(hipblasLtBfloat16));
+        EXPECT_EQ(shape.blockBound % kA2AGemmMaxBoundStep, 0) << shape.blockBound;
+        EXPECT_LE(rowBytes / 16, int64_t{1} << 14) << shape.blockBound;
+        EXPECT_EQ((shape.tokens * rowBytes) % 128, 0) << shape.tokens << " x " << shape.blockBound;
+    }
+}
+
 // One rule has to give a legal fused-A2A problem at every world, with the same
 // shard per rank and the same local tail.
 TEST(FusedA2AWorldShape_smoke, EveryWorldFrom2To8IsTileDivisible)
@@ -371,7 +399,8 @@ class FusedA2AMultiProcess_multi_gpu
 {
 };
 
-class FusedA2AStagingKeep_multi_gpu : public ::testing::TestWithParam<uint32_t>
+class FusedA2AStagingKeep_multi_gpu
+    : public ::testing::TestWithParam<std::tuple<uint32_t, A2AGemmShape>>
 {
 };
 
@@ -424,9 +453,12 @@ TEST_P(FusedA2AMultiProcess_multi_gpu, ReusedChannelsStayCorrect)
 
 TEST_P(FusedA2AStagingKeep_multi_gpu, StagingBufferHoldsTheGatheredB)
 {
-    expect_ranks_pass(
-        GetParam(),
-        {{"A2A_COLLECTIVE", collective_name(Collective::A2AGemm)}, {"A2A_GATHER_KEEP", "1"}});
+    const A2AGemmShape shape = std::get<1>(GetParam());
+    expect_ranks_pass(std::get<0>(GetParam()),
+                      {{"A2A_COLLECTIVE", collective_name(Collective::A2AGemm)},
+                       {"A2A_GATHER_KEEP", "1"},
+                       {"A2A_TOKENS", std::to_string(shape.tokens)},
+                       {"A2A_BLOCK_BOUND", std::to_string(shape.blockBound)}});
 }
 
 INSTANTIATE_TEST_SUITE_P(
@@ -441,9 +473,12 @@ INSTANTIATE_TEST_SUITE_P(
         return std::string(tag) + "_" + std::to_string(std::get<1>(info.param)) + "gpu";
     });
 
-INSTANTIATE_TEST_SUITE_P(World,
-                         FusedA2AStagingKeep_multi_gpu,
-                         ::testing::ValuesIn(kFusedWorlds),
-                         [](const ::testing::TestParamInfo<uint32_t>& info) {
-                             return std::to_string(info.param) + "gpu";
-                         });
+INSTANTIATE_TEST_SUITE_P(
+    World,
+    FusedA2AStagingKeep_multi_gpu,
+    ::testing::Combine(::testing::ValuesIn(kFusedWorlds), ::testing::ValuesIn(kStagingKeepShapes)),
+    [](const ::testing::TestParamInfo<std::tuple<uint32_t, A2AGemmShape>>& info) {
+        const A2AGemmShape shape = std::get<1>(info.param);
+        return std::to_string(std::get<0>(info.param)) + "gpu_" + std::to_string(shape.tokens)
+               + "x" + std::to_string(shape.blockBound);
+    });

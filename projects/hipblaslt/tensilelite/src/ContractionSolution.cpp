@@ -86,6 +86,22 @@ namespace TensileLite
                                         - reinterpret_cast<intptr_t>(inputs.d));
         }
 
+        size_t checkedAdd(size_t a, size_t b)
+        {
+            if(b > std::numeric_limits<size_t>::max() - a)
+                throw std::runtime_error("Kernel launch size overflows size_t");
+            return a + b;
+        }
+
+        // Twinned with KernelWriterAssembly.py a2aTailCopy.
+        size_t a2aGemmTailWorkGroups(ContractionSolution::Problem const& problem)
+        {
+            const size_t rowBytes = problem.boundSize(0) / problem.world()
+                                    * static_cast<size_t>(problem.b().elementBytes());
+            const size_t rows = std::max<size_t>(1, FUSED_A2A_TAIL_COPY_BYTES / rowBytes);
+            return CeilDivide(problem.freeSizeB(0), rows);
+        }
+
         size_t checkedMultiply(size_t a, size_t b)
         {
             if(b != 0 && a > std::numeric_limits<size_t>::max() / b)
@@ -2270,6 +2286,16 @@ namespace TensileLite
             }
         }
 
+        if(problemType.fusedA2A == FusedA2A::A2AGemm
+           && (inputs.fusedA2ADrain & FUSED_A2A_GATHER_KEEP))
+        {
+            if(enableCluster || sizeMapping.isPersistent() || rv.numWorkGroups.y != 1
+               || rv.numWorkGroups.z != 1)
+                throw std::runtime_error(
+                    "[fused-a2a] A2AGemm gather-keep requires a linear tile grid");
+            rv.numWorkGroups.x = checkedAdd(rv.numWorkGroups.x, a2aGemmTailWorkGroups(problem));
+        }
+
         rv.clusterDim = sizeMapping.clusterDim;
 
         // The HIP driver rejects a cluster launch whose grid is not divisible by
@@ -3498,6 +3524,10 @@ namespace TensileLite
                     rv.args.template append<int64_t>("batchOffsetB", inputs.batchOffsetB);
                     break;
                 case CustomArgSemantic::FusedA2ASegment:
+                    if(problemType.fusedA2A == FusedA2A::A2AGemm
+                       && (inputs.fusedA2ADrain & FUSED_A2A_GATHER_KEEP))
+                        throw std::runtime_error(
+                            "[fused-a2a] A2AGemm gather-keep requires a generated kernel");
                 {
                     if(problemType.fusedA2A == FusedA2A::A2AGemm)
                         checkA2AGemmBufAligned(inputs.fusedA2APeers, inputs.fusedA2AMyRank);

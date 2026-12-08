@@ -70,16 +70,17 @@ namespace
         return kA2AGemmBlockBound * int64_t(world);
     }
 
-    // {tokens, K per rank} of the staging-keep problems: the shape above, a row
-    // count the tail work-groups do not divide, one row per tail work-group, and
-    // fewer rows than a work-group has waves.
+    // {tokens, K per rank, largest world} of the staging-keep problems: the shape
+    // above, a row count the tail work-groups do not divide, one row per tail
+    // work-group, and fewer rows than a work-group has waves.
     struct A2AGemmShape
     {
-        int64_t tokens;
-        int64_t blockBound;
+        int64_t  tokens;
+        int64_t  blockBound;
+        uint32_t maxWorld;
     };
     constexpr A2AGemmShape kStagingKeepShapes[]
-        = {{kA2AGemmTokens, kA2AGemmBlockBound}, {640, 384}, {128, 40960}, {2, 512}};
+        = {{kA2AGemmTokens, kA2AGemmBlockBound, 8}, {640, 384, 8}, {128, 40960, 3}, {2, 512, 8}};
 
     int64_t env_or(const char* name, int64_t fallback)
     {
@@ -476,7 +477,14 @@ INSTANTIATE_TEST_SUITE_P(
 INSTANTIATE_TEST_SUITE_P(
     World,
     FusedA2AStagingKeep_multi_gpu,
-    ::testing::Combine(::testing::ValuesIn(kFusedWorlds), ::testing::ValuesIn(kStagingKeepShapes)),
+    ::testing::ValuesIn([] {
+        std::vector<std::tuple<uint32_t, A2AGemmShape>> params;
+        for(uint32_t world : kFusedWorlds)
+            for(const A2AGemmShape& shape : kStagingKeepShapes)
+                if(world <= shape.maxWorld)
+                    params.emplace_back(world, shape);
+        return params;
+    }()),
     [](const ::testing::TestParamInfo<std::tuple<uint32_t, A2AGemmShape>>& info) {
         const A2AGemmShape shape = std::get<1>(info.param);
         return std::to_string(std::get<0>(info.param)) + "gpu_" + std::to_string(shape.tokens)

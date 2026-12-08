@@ -42,8 +42,8 @@
 #endif
 #include <hipblaslt/hipblaslt-experimental.h>
 
-#if !defined(HIPBLASLT_EXPERIMENTAL_GEMM_A2A) || HIPBLASLT_EXPERIMENTAL_GEMM_A2A != 1
-#error "This sample is written for revision 1 of hipBLASLt GEMM_A2A; see the CHANGELOG"
+#if !defined(HIPBLASLT_EXPERIMENTAL_GEMM_A2A) || HIPBLASLT_EXPERIMENTAL_GEMM_A2A != 2
+#error "This sample is written for revision 2 of hipBLASLt GEMM_A2A; see the CHANGELOG"
 #endif
 
 #include <SdmaQueue.hpp>
@@ -765,12 +765,12 @@ namespace
 
 int main()
 {
-    // The header says revision 1; the loaded library must have the same one. A program with a
+    // The header says revision 2; the loaded library must have the same one. A program with a
     // non-experimental path would fall back to it here instead of stopping. Against a library
     // without the GEMM_A2A functions, the program fails to load or at its first call instead.
-    if(hipblasLtExperimentalGetFeatureRevision("GEMM_A2A") != 1)
+    if(hipblasLtExperimentalGetFeatureRevision("GEMM_A2A") != 2)
     {
-        std::printf("The loaded hipBLASLt does not have revision 1 of GEMM_A2A\n");
+        std::printf("The loaded hipBLASLt does not have revision 2 of GEMM_A2A\n");
         return kStatusFailed;
     }
 

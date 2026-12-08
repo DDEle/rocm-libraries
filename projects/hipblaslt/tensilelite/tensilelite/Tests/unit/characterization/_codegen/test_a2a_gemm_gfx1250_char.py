@@ -9,8 +9,10 @@ switch rebuilds the TDM descriptor's global address without waiting on the
 tensor loads, leaving the main loop as the plain GEMM's.
 """
 
+import functools
 import os
 import re
+import tempfile
 from collections import Counter
 
 import pytest
@@ -104,26 +106,150 @@ def _loop_syncs(src):
     return [ln.split("//")[0].strip() for ln in _loop_lines(src) if ln.startswith(_EXACT_IN_LOOP)]
 
 
-@pytest.fixture(scope="module")
-def results():
-    results = emit_kernels_from_config(_CONFIG, limit=8, arch=_ARCH)
+_PILE_UP = 4
+
+
+def _blocks(src):
+    lines = src.splitlines()
+    body = lines[next(i for i, ln in enumerate(lines) if ln.startswith("label_ASM_Start:")):]
+    blocks, at, cur = [], {}, None
+    for ln in body:
+        text = ln.split("//")[0].strip()
+        if not text or text.startswith(("/", ";", ".")):
+            continue
+        if text.endswith(":"):
+            if cur:
+                cur = None
+            if cur is None:
+                cur = []
+                blocks.append(cur)
+            at[text[:-1]] = len(blocks) - 1
+            continue
+        if cur is None:
+            cur = []
+            blocks.append(cur)
+        cur.append(ln.strip())
+        if text.startswith(("s_branch", "s_cbranch", "s_endpgm", "s_setpc")):
+            cur = None
+    return blocks, at
+
+
+def _cluster_barrier_problems(src):
+    """Walk every control-flow path as wave 0, counting signals minus waits at the cluster
+    scope. Branches are resolved only on the WaveIdx == 0 guard and on LoopCounterL == 0, and
+    taken both ways otherwise."""
+    blocks, at = _blocks(src)
+    problems, seen, work = [], set(), [(0, 0, None)]
+    while work:
+        state = work.pop()
+        if state in seen:
+            continue
+        seen.add(state)
+        b, net, zero = state
+        insts = blocks[b]
+        for ln in insts:
+            if ln.startswith("s_barrier_signal -3"):
+                net += 1
+            elif ln.startswith("s_barrier_wait -3"):
+                net -= 1
+            elif re.match(r"s_(?!b?cmp)\w+ s\[sgprLoopCounterL\]", ln):
+                zero = None
+            if not 0 <= net < _PILE_UP:
+                problems.append(f"net {net} at {ln!r} in the block of {insts[0]!r}")
+                break
+        else:
+            last = insts[-1].split("//")[0].split() if insts else []
+            op = last[0] if last else ""
+            if op == "s_endpgm":
+                if net:
+                    problems.append(f"{net} signals unconsumed at {insts[-1]!r}")
+                continue
+            if op == "s_setpc_b64":
+                edges = [(at[re.search(r"branch to (label_\w+)", insts[-1]).group(1)], zero)]
+            elif op == "s_branch":
+                edges = [(at[last[1]], zero)]
+            elif op in ("s_cbranch_scc0", "s_cbranch_scc1"):
+                prev = insts[-2] if len(insts) > 1 else ""
+                taken, fall, want = (at[last[1]], zero), (b + 1, zero), op.endswith("1")
+                if re.match(r"s_cmp_eq_u32 s\[sgprWaveIdx\], 0\b", prev):
+                    edges = [taken if want else fall]
+                elif re.match(r"s_cmp_eq_u32 s\[sgprLoopCounterL\], 0\b", prev):
+                    edges = [(taken[0], want), (fall[0], not want)]
+                    if zero is not None:
+                        edges = [edges[0] if zero == want else edges[1]]
+                else:
+                    edges = [taken, fall]
+            else:
+                edges = [(b + 1, zero)]
+            work += [(t, net, z) for t, z in edges if t < len(blocks)]
+    return problems
+
+
+def _switch_regions(src):
+    """Loop exit through the last-segment label (both switches), and each prologue switch from
+    its last-segment test through the flag-ready label."""
+    lines = src.splitlines()
+
+    def find(prefix, lo=0):
+        return next(i for i in range(lo, len(lines)) if lines[i].startswith(prefix))
+
+    regions = [lines[find("label_LoopEndL:"):find("label_A2ALastSegment:")]]
+    for i in range(find("label_LoopBeginL:")):
+        if _SWITCH_START in lines[i]:
+            begin = max(j for j in range(i) if "last segment?" in lines[j])
+            regions.append(lines[begin:find("label_A2AFlagReady", i)])
+    return [_instructions("\n".join(r)) for r in regions]
+
+
+_CLUSTERS = (None, (2, 1), (3, 2), (2, 4))
+
+
+def _emit(config, cluster):
+    return emit_kernels_from_config(
+        config, limit=8 if cluster is None else None, arch=_ARCH,
+        size_group_index=0 if cluster is None else 1,
+        cluster_dim=None if cluster is None else list(cluster))
+
+
+@functools.cache
+def _a2a_kernels(cluster):
+    results = _emit(_CONFIG, cluster)
     assert len(results) >= 1, f"Expected >=1 kernel, got {len(results)}"
     return results
 
 
-@pytest.fixture(scope="module")
-def plain_results(tmp_path_factory):
+@functools.cache
+def _plain_kernels(cluster):
     """The same forks as plain GEMMs, with the knobs A2AGemm pins set to the pinned values."""
     config = yaml.safe_load(open(_CONFIG))
     group = config["BenchmarkProblems"][0]
     group[0]["FusedA2A"] = "Disabled"
-    group[1]["ForkParameters"] += [{"OptNoLoadLoop": [0]},
-                                   {"AssertSummationElementMultiple": [64]}]
-    for size in group[1]["BenchmarkFinalParameters"][0]["ProblemSizes"]:
-        size["Exact"].pop("world", None)
-    path = tmp_path_factory.mktemp("a2a_gemm_plain") / "plain.yaml"
-    path.write_text(yaml.safe_dump(config))
-    return emit_kernels_from_config(str(path), limit=8, arch=_ARCH)
+    for size_group in group[1:]:
+        size_group["ForkParameters"] += [{"OptNoLoadLoop": [0]},
+                                         {"AssertSummationElementMultiple": [64]}]
+        for size in size_group["BenchmarkFinalParameters"][0]["ProblemSizes"]:
+            size["Exact"].pop("world", None)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "plain.yaml")
+        with open(path, "w") as f:
+            yaml.safe_dump(config, f)
+        return _emit(path, cluster)
+
+
+@pytest.fixture(scope="module", params=_CLUSTERS,
+                ids=lambda c: "flat" if c is None else "cluster%dx%d" % c)
+def cluster(request):
+    return request.param
+
+
+@pytest.fixture(scope="module")
+def results(cluster):
+    return _a2a_kernels(cluster)
+
+
+@pytest.fixture(scope="module")
+def plain_results(cluster):
+    return _plain_kernels(cluster)
 
 
 def test_a2a_gemm_gfx1250_emits_assembly(results):
@@ -297,9 +423,42 @@ def test_a2a_gemm_gfx1250_loop_body_matches_plain_gemm(results, plain_results):
             f"+{dict(fused - ref)} -{dict(ref - fused)}")
 
 
-def test_a2a_gemm_gfx1250_golden(results, snapshot):
-    digest = sorted(
+def test_a2a_gemm_gfx1250_cluster_barriers_balance_on_every_path(results, cluster):
+    assert cluster is None or {_pgr(src) for (_b, src, _e) in results} == {1, 2}
+    for base, src, _err in results:
+        assert ("s_barrier_signal -3" in src) == (cluster is not None), (
+            f"Kernel {base!r}: cluster barriers do not match ClusterDim")
+        problems = _cluster_barrier_problems(src)
+        assert not problems, f"Kernel {base!r}: {problems[:3]}"
+
+
+def test_plain_gemm_gfx1250_cluster_barriers_balance_on_every_path(plain_results):
+    for base, src, _err in plain_results:
+        problems = _cluster_barrier_problems(src)
+        assert not problems, f"Kernel {base!r}: {problems[:3]}"
+
+
+def test_a2a_gemm_gfx1250_switch_regions_hold_no_sync_and_no_group1_write(results):
+    for base, src, _err in results:
+        regions = _switch_regions(src)
+        assert len(regions) == 1 + (_pgr(src) == 2), f"Kernel {base!r}: {len(regions)} regions"
+        for region in regions:
+            bad = [ln for ln in region
+                   if ln.startswith(("s_barrier", "s_wait_tensorcnt", "tensor_load"))
+                   or re.match(r"s_\w+ s\[sgprtdm\w*Group1", ln)]
+            assert not bad, f"Kernel {base!r}: switch region syncs or rewrites Group1: {bad[:3]}"
+
+
+def _digest(results):
+    return sorted(
         ({"basename": b, "err": e} for (b, _s, e) in results),
         key=lambda d: d["basename"],
     )
-    assert digest == snapshot
+
+
+def test_a2a_gemm_gfx1250_golden(snapshot):
+    assert _digest(_a2a_kernels(None)) == snapshot
+
+
+def test_a2a_gemm_gfx1250_cluster_golden(snapshot):
+    assert [_digest(_a2a_kernels(c)) for c in _CLUSTERS[1:]] == snapshot

@@ -17,7 +17,9 @@ the fixed Srd+2 window alone, and count the work-group out after the loop. The
 enqueuer's lanes stop at the group start, and a2aBatchSpan, run on a grid of
 shapes, leaves the batch, the group's first block and the first gathered segment
 in the A2A registers. The enqueuer's group seed and group loop head, run on a grid
-of batches, visit each queue's peer groups in order.
+of batches, visit each queue's peer groups in order. On gfx1250, over a grid of ClusterDim
+and A2APeerGroups, the batch, group and flag slot instructions of the consumer and the
+enqueuer are run as one protocol.
 """
 
 import functools
@@ -27,6 +29,7 @@ import os
 import re
 
 import pytest
+import yaml
 
 from config_harness import assert_assembles, assert_no_sgpr_hazards, emit_kernels_from_config
 from tensilelite.Components.Signature import fusedA2AKernArgLayout
@@ -107,12 +110,21 @@ _SALU = {
     "s_max_u32": lambda a, b, c: (max(a, b), a > b),
     "s_max_i32": lambda a, b, c: (max(_i32(a), _i32(b)), _i32(a) > _i32(b)),
     "s_cselect_b32": lambda a, b, c: (a if c else b, c),
+    "s_and_b32": lambda a, b, c: (a & b, a & b != 0),
+    "s_or_b32": lambda a, b, c: (a | b, a | b != 0),
+    "s_lshl_b32": lambda a, b, c: (a << (b & 31) & 0xFFFFFFFF, a << (b & 31) & 0xFFFFFFFF != 0),
+    "s_lshr_b32": lambda a, b, c: (a >> (b & 31), a >> (b & 31) != 0),
 }
 _SCMPS = {
     "s_cmp_eq_u32": lambda a, b: a == b,
     "s_cmp_gt_u32": lambda a, b: a > b,
     "s_cmp_ge_u32": lambda a, b: a >= b,
+    "s_cmp_lg_u32": lambda a, b: a != b,
+    "s_cmp_lt_u32": lambda a, b: a < b,
+    "s_cmp_le_u32": lambda a, b: a <= b,
 }
+_SKIP = ("s_nop", "s_wait_alu", "s_set_vgpr_msb")
+_LANE_ADDS = ("v_add_u32", "v_add_nc_u32")
 _OPS = {
     "v_cvt_f64_u32": float,
     "v_rcp_f64": lambda a: 1.0 / a,
@@ -120,7 +132,9 @@ _OPS = {
     "v_cvt_u32_f64": int,
     "v_mul_lo_u32": lambda a, b: a * b,
     "v_sub_u32": lambda a, b: a - b,
+    "v_sub_nc_u32": lambda a, b: a - b,
     "v_add_u32": lambda a, b: a + b,
+    "v_add_nc_u32": lambda a, b: a + b,
     "v_readfirstlane_b32": lambda a: a,
     "v_mov_b32": lambda a: a,
     "s_mov_b32": lambda a: a,
@@ -160,9 +174,15 @@ def _run(insts, regs):
     lane = True
     scc = None
     for op, args in insts:
+        if op in _SKIP:
+            continue
         vals = [regs[a] if a in regs else int(a, 0) for a in args[op not in _SCMPS:]]
         if op == "v_cmpx_ge_u32":
             lane = regs[args[1]] >= regs[args[2]]
+        elif op == "v_cmp_ge_u32":
+            regs[args[0]] = vals[0] >= vals[1]
+        elif op == "s_mov_b32" and args[0] == "exec_lo":
+            lane = bool(vals[0] & 1)
         elif op == "s_mov_b64":
             assert args == ["exec", "-1"], args
             lane = True
@@ -176,7 +196,7 @@ def _run(insts, regs):
             assert scc is not None or op not in ("s_subb_u32", "s_cselect_b32"), f"{op} before SCC is set"
             v, scc = _SALU[op](*vals, scc)
             regs[args[0]] = v & 0xFFFFFFFF
-        elif op != "s_nop" and (op != "v_add_u32" or lane):
+        elif op not in _LANE_ADDS or lane:
             v = _OPS[op](*vals)
             regs[args[0]] = v & 0xFFFFFFFF if isinstance(v, int) else v
             for key in [k for k in regs if k.startswith(args[0] + "@")]:
@@ -354,6 +374,240 @@ def test_a2a_gemm_gfx950_group_walk():
                     order = [g for g in itertools.chain(range(i, -1, -1), range(W - 2, i, -1)) if g < len(sizes)]
                     assert got == [(starts[g], sizes[g]) for g in order], \
                         f"Kernel {base!r}: W={W} n={n} queue {i} places (first, count) {got}"
+
+
+_ARCH_1250 = "gfx1250"
+_CONFIG_1250 = os.path.join(os.path.dirname(_COMM), "gfx1250", "a2a_gemm.yaml")
+_CLUSTERS = [[1, 1], [2, 1], [4, 1], [2, 2], [2, 4], [1, 3], [3, 2]]
+_CAPS = [0, 1, 2, 7]
+_FIELDS = ("A2ABlockLo", "A2ABlockCount", "A2AShardIdx", "gLo", "A2AFlagRow", "iB")
+
+# (numCu, W, F, N1)
+_PROTOCOL_SHAPES = [
+    (96, 8, 32, 8), (96, 8, 32, 7), (96, 2, 32, 8), (96, 3, 32, 7), (96, 5, 64, 8),
+    (32, 8, 32, 8), (32, 4, 32, 11), (96, 8, 1, 31), (96, 8, 1, 40), (96, 4, 1, 31),
+    (96, 2, 1, 9), (64, 7, 3, 20), (50, 5, 3, 17), (96, 8, 5, 13), (7, 6, 2, 10),
+    (96, 1, 32, 8), (96, 1, 1, 31), (24, 8, 3, 30),
+] + [(96, W, 1, 45) for W in (2, 3, 4, 6)]
+
+
+def _batch_model(b, U, F, numCu, N1):
+    """(iB, bLo, count) of the batch of token block b, with U token blocks to a cluster row."""
+    iB = (b - b % U) * F // numCu
+    bLo = U * -(-iB * numCu // (F * U))
+    bHi = min(U * -(-(iB + 1) * numCu // (F * U)), N1)
+    return iB, bLo, bHi - bLo
+
+
+def _group_model(lo, count, U, W, cap):
+    """(first block, block count) of the peer groups of the batch [lo, lo + count), in order."""
+    groups, row = [], 0
+    for rows in _group_sizes(-(-count // U), W, cap):
+        groups.append((lo + U * row, min(lo + U * (row + rows), lo + count) - lo - U * row))
+        row += rows
+    return groups
+
+
+def _consumer_model(b, U, F, numCu, N1, W, cap):
+    """(A2ABlockLo, A2ABlockCount, A2AShardIdx, gLo, A2AFlagRow, iB) of token block b."""
+    iB, lo, count = _batch_model(b, U, F, numCu, N1)
+    for g, (first, n) in enumerate(_group_model(lo, count, U, W, cap)):
+        if first <= b < first + n:
+            return lo, count, g + 1, first, first * max(W - 1, 1), iB
+    raise AssertionError((b, U, F, numCu, N1, W, cap))
+
+
+def _queue_model(groups, i, W):
+    """The (first block, block count, flag slot) queue i places, in order."""
+    order = [g for g in itertools.chain(range(i, -1, -1), range(W - 2, i, -1)) if g < len(groups)]
+    return [(*groups[g], groups[g][0] * (W - 1) + i) for g in order]
+
+
+def _line_end(src, anchor, start=0):
+    return src.index("\n", src.index(anchor, start)) + 1
+
+
+class _Programs:
+    """The instruction runs of one gfx1250 A2AGemm kernel that fix the batches, groups and flag slots."""
+
+    def __init__(self, src):
+        layout = fusedA2AKernArgLayout()
+        wOff = int(re.search(r"^s_load_(?:dword|b32) s\[sgprA2AW\], \S+, (\w+)", src, re.M).group(1), 0)
+        cuOff = wOff + layout["FusedNumCu"] - layout["FusedW"]
+        [self.numCu] = re.findall(rf"^s_load_(?:dword|b32) (s\d+), \S+, {cuOff:#x}\b", src, re.M)
+        self.iB = re.search(r"^s_lshl_b32 \S+, (\S+), 2 +// iB \* 4", src, re.M).group(1)
+        start = _line_end(src, "// wait FusedNumCu, counter_ptr and the peer-group lines")
+        self.consumer = _insts(src[start:src.rindex("\n", 0, src.index("// W == 1?", start)) + 1])
+        tail = src[src.index(".set sgprA2AFlagRow"):]
+        sub = re.search(r"^s_sub_u32 (\S+), s\[sgprA2AW\], 1 +// W - 1.*$", tail, re.M)
+        rest = [re.search(pattern.format(sub.group(1)), tail, re.M) for pattern in (
+            r"^s_max_u32 {0}, {0}, 1 +// at least 1.*$",
+            r"^s_mul_i32 s\[sgprA2AFlagRow\], s\[sgprA2AShardCounter\], {0} +// flag row = gLo \* \(W-1\).*$")]
+        self.flagRow = _insts("\n".join(m.group(0) for m in [sub, *rest]))
+
+        self.lo = re.search(r"^s_mov_b32 (\S+), s\[sgprA2ABlockLo\] +// this batch", src, re.M).group(1)
+        step = re.search(r"^label_a2a_next_batch\w*:[^\n]*\n(.*?)^label_a2a_place_batch\w*:", src, re.M | re.S)
+        self.nextBatch = _insts(step.group(1))
+
+        seedStart = _line_end(src, "label_a2a_own_ring:")
+        walk = re.search(r"^label_sdma_pad_done\w*:[^\n]*\n(.*?)^label_a2a_group_loop\w*:[^\n]*\n"
+                         r"(.*?// flag slot = gLo\*\(W-1\) \+ i[^\n]*\n)", src[seedStart:], re.M | re.S)
+        gk = re.search(r"^v_mov_b32 v(\d+), \S+ +// GK -> packet state[^\n]*\n",
+                       src[seedStart:seedStart + walk.start()], re.M)
+        lanes = re.compile(rf"^v_writelane_b32 v{gk.group(1)}, [^\n]*\n", re.M)
+        seedEnd = lanes.search(src, seedStart + gk.end()).end()
+        while (more := lanes.match(src, seedEnd)):
+            seedEnd = more.end()
+        seed = [line for line in src[seedStart:seedEnd].splitlines(True)
+                if not re.search(r"// (?:(?:peer group|cursor pair) offset = |[rs] - W|[rs] >= W\?|wrap [rs] once)", line)
+                and not line.startswith("s_load_")]
+        pre, head = walk.groups()
+        self.setup = _insts("".join(seed)) + _insts(pre)
+        self.head = _insts(head)
+        self.queue = re.search(r"^s_add_u32 \S+, (s\d+), 1 +// i \+ 1", pre, re.M).group(1)
+        self.groupLo = re.search(r"^s_add_u32 (\S+), \1, (s\d+) +// first block of group g", pre, re.M).group(2)
+        self.row, self.nBlk = re.search(r"^s_sub_u32 (\S+), \1, (\S+) +// first block of this group",
+                                        head, re.M).groups()
+        self.slot = re.search(r"^s_add_u32 (\S+), \1, \S+ +// flag slot = gLo\*\(W-1\) \+ i", head, re.M).group(1)
+
+    def consumers(self, numCu, W, F, N1):
+        """b -> (A2ABlockLo, A2ABlockCount, A2AShardIdx, gLo, A2AFlagRow, iB) of every token block."""
+        result = {}
+        for b in range(N1):
+            regs = _run(self.consumer, {self.numCu: numCu, "s[sgprA2AW]": W, "s[sgprWorkGroup1]": b,
+                                        "s[sgprNumWorkGroups0]": F, "s[sgprNumWorkGroups1]": N1})
+            iB, gLo = regs[self.iB], regs["s[sgprA2AShardCounter]"]
+            regs = _run(self.flagRow, regs)
+            result[b] = tuple(regs[f"s[sgpr{r}]"] for r in ("A2ABlockLo", "A2ABlockCount", "A2AShardIdx")) \
+                + (gLo, regs["s[sgprA2AFlagRow]"], iB)
+        return result
+
+    def next_batch(self, numCu, F, N1, lo, count):
+        regs = _run(self.nextBatch, {self.numCu: numCu, "s[sgprNumWorkGroups0]": F, "s[sgprNumWorkGroups1]": N1,
+                                     self.lo: lo, "s[sgprA2ABlockCount]": count})
+        return regs[self.lo], regs["s[sgprA2ABlockCount]"]
+
+    def walk(self, W, lo, count, i):
+        """The (first block, block count, flag slot) queue i places for the batch [lo, lo + count), in order."""
+        regs = _run(self.setup, {"s[sgprA2AW]": W, "s[sgprA2ABlockCount]": count, self.queue: i,
+                                 self.groupLo: lo})
+        placed, left = [], count
+        while left > 0 and len(placed) <= W:
+            regs = _run(self.head, regs)
+            placed.append((regs[self.row], regs[self.nBlk], regs[self.slot]))
+            left -= regs[self.nBlk]
+        return placed
+
+
+@pytest.fixture(scope="module")
+def cluster_programs(tmp_path_factory):
+    """(ClusterDim, A2APeerGroups) -> _Programs of the MT128 PGR 1 gfx1250 kernel."""
+    config = yaml.safe_load(open(_CONFIG_1250))
+    group = config["BenchmarkProblems"][0]
+    del group[1]
+    pins = {"MatrixInstruction": [[16, 16, 32, 1, 1, 4, 4, 2, 2]], "PrefetchGlobalRead": [1],
+            "ClusterDim": _CLUSTERS, "A2APeerGroups": _CAPS}
+    forks = group[1]["ForkParameters"]
+    group[1]["ForkParameters"] = [f for f in forks if not pins.keys() & f.keys()] + [{k: v} for k, v in pins.items()]
+    path = tmp_path_factory.mktemp("a2a_gemm_cluster") / "cluster.yaml"
+    path.write_text(yaml.safe_dump(config))
+    programs = {}
+    for cluster in _CLUSTERS:
+        for base, src, err in emit_kernels_from_config(str(path), limit=None, arch=_ARCH_1250, cluster_dim=cluster):
+            assert err == 0, base
+            cap = _PEER_GROUPS.search(src)
+            programs[tuple(cluster), int(cap.group(1)) if cap else 0] = _Programs(src)
+    assert len(programs) == len(_CLUSTERS) * len(_CAPS)
+    return programs
+
+
+def _per_kernel(test):
+    test = pytest.mark.parametrize("cap", _CAPS)(test)
+    return pytest.mark.parametrize("cluster", _CLUSTERS, ids=lambda c: f"{c[0]}x{c[1]}")(test)
+
+
+def test_a2a_gemm_batch_model():
+    rows = lambda U: [_consumer_model(b, U, 32, 96, 8, 8, 0) for b in range(8)]
+    assert [m[2:5] for m in rows(1)] == [(1, 0, 0), (2, 1, 7), (3, 2, 14), (1, 3, 21), (2, 4, 28), (3, 5, 35),
+                                        (1, 6, 42), (2, 7, 49)]
+    assert [m[:2] for m in rows(2)] == [(0, 4)] * 4 + [(4, 2)] * 2 + [(6, 2)] * 2
+    assert [m[2:5] for m in rows(2)] == [(1, 0, 0), (1, 0, 0), (2, 2, 14), (2, 2, 14),
+                                        (1, 4, 28), (1, 4, 28), (1, 6, 42), (1, 6, 42)]
+    assert [m[:2] for m in rows(4)] == [(0, 4)] * 4 + [(4, 4)] * 4
+    assert [m[2:5] for m in rows(4)] == [(1, 0, 0)] * 4 + [(1, 4, 28)] * 4
+    assert _batch_model(6, 2, 32, 96, 7) == (2, 6, 1) and _group_model(6, 1, 2, 8, 0) == [(6, 1)]
+    assert _group_model(0, 31, 2, 8, 0)[5] == (28, 3) and _consumer_model(30, 2, 1, 96, 31, 8, 0)[3] == 28
+    assert _queue_model(_group_model(0, 16, 1, 4, 0), 1, 4) == [(6, 5, 19), (0, 6, 1), (11, 5, 34)]
+
+
+@_per_kernel
+def test_a2a_gemm_gfx1250_batches_and_groups(cluster_programs, cluster, cap):
+    U, prog = cluster[1], cluster_programs[tuple(cluster), cap]
+    for numCu, W, F, N1 in _PROTOCOL_SHAPES:
+        shape = f"numCu={numCu} W={W} F={F} N1={N1}"
+        got = prog.consumers(numCu, W, F, N1)
+        for k, field in enumerate(_FIELDS):
+            for r in range(-(-N1 // U)):
+                row = range(r * U, min((r + 1) * U, N1))
+                seen = {b: got[b][k] for b in row}
+                assert len(set(seen.values())) == 1, (
+                    f"{shape}: the blocks of cluster row {r} disagree on {field}: {seen}")
+        for b in range(N1):
+            assert got[b] == _consumer_model(b, U, F, numCu, N1, W, cap), (
+                f"{shape} b={b}: (lo, count, shard, gLo, flag row, iB) {got[b]}")
+        batches = sorted({got[b][:2] for b in range(N1)})
+        assert [lo for lo, _n in batches] == [0] + [lo + n for lo, n in batches[:-1]] \
+            and sum(n for _lo, n in batches) == N1, f"{shape}: batches {batches} do not tile [0, {N1})"
+        counters = (N1 - 1) * F // numCu + 1
+        assert max(got[b][5] for b in range(N1)) < counters, f"{shape}: iB past the {counters} counters"
+
+
+@_per_kernel
+def test_a2a_gemm_gfx1250_enqueue_walk(cluster_programs, cluster, cap):
+    U, prog = cluster[1], cluster_programs[tuple(cluster), cap]
+    for numCu, W, F, N1 in _PROTOCOL_SHAPES:
+        shape = f"numCu={numCu} W={W} F={F} N1={N1}"
+        got = prog.consumers(numCu, W, F, N1)
+        batches = [got[0][:2]]
+        while sum(batches[-1]) < N1:
+            nxt = prog.next_batch(numCu, F, N1, *batches[-1])
+            assert nxt == got[sum(batches[-1])][:2], (
+                f"{shape}: the batch after {batches[-1]} is {nxt}, its blocks' consumers get "
+                f"{got[sum(batches[-1])][:2]}")
+            batches.append(nxt)
+        assert sum(batches[-1]) == N1, f"{shape}: the batches end at {sum(batches[-1])}"
+        if W == 1:
+            continue
+        for lo, count in batches:
+            groups = _group_model(lo, count, U, W, cap)
+            for i in range(W - 1):
+                placed = prog.walk(W, lo, count, i)
+                assert placed == _queue_model(groups, i, W), (
+                    f"{shape} batch [{lo}, {lo + count}) queue {i}: places (first, count, slot) {placed}")
+                blocks = sorted(b for first, n, _slot in placed for b in range(first, first + n))
+                assert blocks == list(range(lo, lo + count)), f"{shape} queue {i}: places blocks {blocks}"
+
+
+@_per_kernel
+def test_a2a_gemm_gfx1250_polled_slots_are_set(cluster_programs, cluster, cap):
+    prog = cluster_programs[tuple(cluster), cap]
+    for numCu, W, F, N1 in _PROTOCOL_SHAPES:
+        if W == 1:
+            continue
+        shape = f"numCu={numCu} W={W} F={F} N1={N1}"
+        got = prog.consumers(numCu, W, F, N1)
+        for lo, count in sorted({got[b][:2] for b in range(N1)}):
+            batch = range(lo, lo + count)
+            polled = {got[b][4] + j for b in batch for j in range(W - 1)}
+            placed = [(i, *p) for i in range(W - 1) for p in prog.walk(W, lo, count, i)]
+            assert polled == {slot for _i, _first, _n, slot in placed}, (
+                f"{shape} batch [{lo}, {lo + count}): polled slots {sorted(polled)}, "
+                f"set slots {sorted(slot for _i, _first, _n, slot in placed)}")
+            for i, first, n, slot in placed:
+                pollers = {b for b in batch if got[b][4] == slot - i}
+                assert pollers == set(range(first, first + n)), (
+                    f"{shape} queue {i}: sets slot {slot} after copying blocks "
+                    f"[{first}, {first + n}), polled by {sorted(pollers)}")
 
 
 @pytest.mark.parametrize("group", _GROUPS)

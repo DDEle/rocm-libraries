@@ -10274,7 +10274,11 @@ class KernelWriterAssembly(KernelWriter):
     A2APeerGroups 0, GK = ceil(A2ABlockCount / (W-1)) and NG = ceil(A2ABlockCount / GK);
     otherwise NG = min(W-1, A2ABlockCount, A2APeerGroups) and GK = ceil(A2ABlockCount / NG).
     With G the group of this work-group's block and gLo that group's first block,
-    A2AShardIdx := G + 1 and A2AFlagRow := gLo * (W-1)."""
+    A2AShardIdx := G + 1 and A2AFlagRow := gLo * (W-1).
+
+    With a2aClusterRows = Ck > 1, a batch is whole cluster rows of Ck token blocks, cut at
+    numTokenBlocks. Its ceil(A2ABlockCount / Ck) rows take the place of its blocks in the
+    groups above, and gLo is the first block of the group's first row."""
     module = Module("a2aBatchSpan")
     layout = fusedA2AKernArgLayout()
     numCu  = self.sgprPool.checkOut(1, tag="a2aBatchSpan_numCu", preventOverflow=False)
@@ -10297,8 +10301,15 @@ class KernelWriterAssembly(KernelWriter):
     acc     = self.sgprPool.checkOut(1, tag="a2aBatchSpan_acc", preventOverflow=False)
     bHi     = self.sgprPool.checkOut(1, tag="a2aBatchSpan_bHi", preventOverflow=False)
 
-    module.add(SMulI32(dst=sgpr(acc), src0=sgpr("WorkGroup1"), src1=sgpr("NumWorkGroups0"),
-                       comment="b * F"))
+    ck = self.a2aClusterRows(kernel)
+    if ck > 1:
+      self.a2aDivClusterRows(kernel, module, acc, "WorkGroup1", vgprRes, "b / Ck")
+      module.add(SMulI32(dst=sgpr(acc), src0=sgpr(acc), src1=ck, comment="rA = b - b % Ck"))
+      module.add(SMulI32(dst=sgpr(acc), src0=sgpr(acc), src1=sgpr("NumWorkGroups0"),
+                         comment="rA * F"))
+    else:
+      module.add(SMulI32(dst=sgpr(acc), src0=sgpr("WorkGroup1"), src1=sgpr("NumWorkGroups0"),
+                         comment="b * F"))
     module.add(scalarUInt24DivideAndRemainder(qReg=iB, dReg=acc, divReg=numCu, rReg=-1,
         tmpVgprRes=vgprRes, wavewidth=ww, doRemainder=False, comment="iB = b * F / numCu"))
 
@@ -10309,8 +10320,10 @@ class KernelWriterAssembly(KernelWriter):
     module.add(scalarUInt24DivideAndRemainder(qReg="A2ABlockLo", dReg=acc,
         divReg="NumWorkGroups0", rReg=-1, tmpVgprRes=vgprRes, wavewidth=ww,
         doRemainder=False, comment="bLo = ceil(iB * numCu / F)"))
+    if ck > 1:
+      self.a2aUpToClusterRow(kernel, module, "A2ABlockLo", vgprRes, "bLo")
 
-    self.a2aBatchCount(module, iB, numCu, acc, bHi, "A2ABlockLo", vgprRes, ww)
+    self.a2aBatchCount(kernel, module, iB, numCu, acc, bHi, "A2ABlockLo", vgprRes, ww)
 
     peerGroups = kernel["A2APeerGroups"]
     # A2AShardCounter holds gLo until the flag row is set.
@@ -10318,28 +10331,35 @@ class KernelWriterAssembly(KernelWriter):
       module.add(SMovB32(dst=sgpr("A2AShardCounter"), src=sgpr("A2ABlockLo"), comment="gLo = bLo"))
       module.add(SMovB32(dst=sgpr("A2AShardIdx"), src=1, comment="first gathered segment = G + 1"))
     else:
+      count = "A2ABlockCount"
+      if ck > 1:
+        count = self.sgprPool.checkOut(1, tag="a2aBatchSpan_rows", preventOverflow=False)
+        module.add(SAddU32(dst=sgpr(count), src0=sgpr("A2ABlockCount"), src1=ck - 1,
+                           comment="blocks + Ck-1"))
+        self.a2aDivClusterRows(kernel, module, count, count, vgprRes,
+                               "count = the batch's cluster rows")
       module.add(SSubU32(dst=sgpr(bHi), src0=sgpr("A2AW"), src1=1, comment="W - 1"))
       module.add(SMaxU32(dst=sgpr(bHi), src0=sgpr(bHi), src1=1,
                          comment="peer queue count, at least 1"))
       if peerGroups == 0:
-        module.add(SAddU32(dst=sgpr(acc), src0=sgpr("A2ABlockCount"), src1=sgpr(bHi),
+        module.add(SAddU32(dst=sgpr(acc), src0=sgpr(count), src1=sgpr(bHi),
                            comment="count + W-1"))
         module.add(SSubU32(dst=sgpr(acc), src0=sgpr(acc), src1=1, comment="count + W-2"))
         module.add(scalarUInt24DivideAndRemainder(qReg=acc, dReg=acc, divReg=bHi, rReg=-1,
             tmpVgprRes=vgprRes, wavewidth=ww, doRemainder=False,
             comment="GK = ceil(count / (W-1))"))
-        module.add(SAddU32(dst=sgpr(bHi), src0=sgpr("A2ABlockCount"), src1=sgpr(acc),
+        module.add(SAddU32(dst=sgpr(bHi), src0=sgpr(count), src1=sgpr(acc),
                            comment="count + GK"))
         module.add(SSubU32(dst=sgpr(bHi), src0=sgpr(bHi), src1=1, comment="count + GK - 1"))
         module.add(scalarUInt24DivideAndRemainder(qReg=bHi, dReg=bHi, divReg=acc, rReg=-1,
             tmpVgprRes=vgprRes, wavewidth=ww, doRemainder=False,
             comment="NG = ceil(count / GK)"))
       else:
-        module.add(SMinU32(dst=sgpr(bHi), src0=sgpr(bHi), src1=sgpr("A2ABlockCount"),
+        module.add(SMinU32(dst=sgpr(bHi), src0=sgpr(bHi), src1=sgpr(count),
                            comment="min(W-1, count)"))
         module.add(SMinU32(dst=sgpr(bHi), src0=sgpr(bHi), src1=peerGroups,
                            comment="NG = min(W-1, count, A2APeerGroups)"))
-        module.add(SAddU32(dst=sgpr(acc), src0=sgpr("A2ABlockCount"), src1=sgpr(bHi),
+        module.add(SAddU32(dst=sgpr(acc), src0=sgpr(count), src1=sgpr(bHi),
                            comment="count + NG"))
         module.add(SSubU32(dst=sgpr(acc), src0=sgpr(acc), src1=1, comment="count + NG - 1"))
         module.add(scalarUInt24DivideAndRemainder(qReg=acc, dReg=acc, divReg=bHi, rReg=-1,
@@ -10348,13 +10368,18 @@ class KernelWriterAssembly(KernelWriter):
       module.add(SMulI32(dst=sgpr("A2AShardCounter"), src0=sgpr(bHi), src1=sgpr(acc),
                          comment="NG * GK"))
       module.add(SSubU32(dst=sgpr("A2AShardCounter"), src0=sgpr("A2AShardCounter"),
-                         src1=sgpr("A2ABlockCount"), comment="s = NG * GK - count"))
+                         src1=sgpr(count), comment="s = NG * GK - count"))
+      if ck > 1:
+        self.sgprPool.checkIn(count)
       module.add(SSubU32(dst=sgpr(bHi), src0=sgpr(bHi), src1=sgpr("A2AShardCounter"),
                          comment="a = NG - s: the groups of GK blocks"))
       module.add(SMulI32(dst=sgpr("A2AShardIdx"), src0=sgpr(bHi), src1=sgpr(acc),
                          comment="t = a * GK"))
       module.add(SSubU32(dst=sgpr("A2AShardCounter"), src0=sgpr("WorkGroup1"),
                          src1=sgpr("A2ABlockLo"), comment="b - bLo"))
+      if ck > 1:
+        self.a2aDivClusterRows(kernel, module, "A2AShardCounter", "A2AShardCounter", vgprRes,
+                               "the block's cluster row in the batch")
       module.add(SCmpGeU32(src0=sgpr("A2AShardCounter"), src1=sgpr("A2AShardIdx"),
                            comment="b - bLo >= t: in a group of GK - 1"))
       module.add(SCSelectB32(dst=sgpr(bHi), src0=sgpr(bHi), src1=0, comment="base = a or 0"))
@@ -10366,8 +10391,12 @@ class KernelWriterAssembly(KernelWriter):
           comment="G = (b - bLo - base) / d"))
       module.add(SMulI32(dst=sgpr(acc), src0=sgpr("A2AShardIdx"), src1=sgpr(acc), comment="G * d"))
       module.add(SAddU32(dst=sgpr(acc), src0=sgpr(acc), src1=sgpr(bHi), comment="G * d + base"))
+      if ck > 1:
+        module.add(SMulI32(dst=sgpr(acc), src0=sgpr(acc), src1=ck,
+                           comment="cluster rows -> blocks"))
       module.add(SAddU32(dst=sgpr("A2AShardCounter"), src0=sgpr(acc), src1=sgpr("A2ABlockLo"),
-                         comment="gLo = bLo + G * d + base"))
+                         comment="gLo = bLo + G * d + base" if ck == 1 else
+                                 "gLo = bLo + Ck * (G * d + base)"))
       module.add(SAddU32(dst=sgpr("A2AShardIdx"), src0=sgpr("A2AShardIdx"), src1=1,
                          comment="first gathered segment = G + 1"))
 
@@ -10431,9 +10460,10 @@ class KernelWriterAssembly(KernelWriter):
     and A2ABlockCount.
 
     A feature-tile-0 work-group of each batch must be dispatched before the
-    work-groups of the batches it places fill every free slot. With
-    WorkGroupMapping >= 0, each mapping group dispatches the feature-tile-0
-    work-groups of all its token blocks first.
+    work-groups of the batches it places fill every free slot. Without a
+    ClusterDim and with WorkGroupMapping >= 0, each mapping group dispatches the
+    feature-tile-0 work-groups of all its token blocks first. With a ClusterDim,
+    the clusters must dispatch in row-major order.
 
     Everything between the election and A2ASkipEnqueue runs on an enqueuer only.
     """
@@ -10668,14 +10698,38 @@ class KernelWriterAssembly(KernelWriter):
                        comment="bLo * F"))
     module.add(scalarUInt24DivideAndRemainder(qReg=hi, dReg=acc, divReg=numCuSgpr, rReg=-1,
         tmpVgprRes=vgprRes, wavewidth=ww, doRemainder=False, comment="iB = bLo * F / numCu"))
-    self.a2aBatchCount(module, hi, numCuSgpr, acc, hi, loSgpr, vgprRes, ww)
+    self.a2aBatchCount(kernel, module, hi, numCuSgpr, acc, hi, loSgpr, vgprRes, ww)
     self.vgprPool.checkIn(tmpV)
     self.sgprPool.checkIn(hi)
     self.sgprPool.checkIn(acc)
     return module
 
-  def a2aBatchCount(self, module, iB, numCu, acc, bHi, lo, vgprRes, ww):
-    """A2ABlockCount = min(ceil((iB+1) * numCu / F), numTokenBlocks) - lo."""
+  def a2aClusterRows(self, kernel):
+    """Token blocks to a cluster row: ClusterDim[1] under a cluster barrier, else 1."""
+    return kernel["ClusterDim"][1] if kernel["ClusterBarrier"] else 1
+
+  def a2aDivClusterRows(self, kernel, module, dst, src, vgprRes, comment):
+    """dst = src / a2aClusterRows."""
+    ck = self.a2aClusterRows(kernel)
+    if ck & (ck - 1) == 0:
+      module.add(SLShiftRightB32(dst=sgpr(dst), shiftHex=log2(ck), src=sgpr(src), comment=comment))
+      return
+    with self.allocTmpSgpr(1, tag="a2aDivClusterRows") as tmpSgprInfo:
+      module.add(SMovB32(dst=sgpr(tmpSgprInfo.idx), src=ck, comment="Ck"))
+      module.add(scalarUInt24DivideAndRemainder(qReg=dst, dReg=src, divReg=tmpSgprInfo.idx,
+          rReg=-1, tmpVgprRes=vgprRes, wavewidth=kernel["WavefrontSize"], doRemainder=False,
+          comment=comment))
+
+  def a2aUpToClusterRow(self, kernel, module, reg, vgprRes, name):
+    """reg = reg rounded up to a multiple of a2aClusterRows."""
+    ck = self.a2aClusterRows(kernel)
+    module.add(SAddU32(dst=sgpr(reg), src0=sgpr(reg), src1=ck - 1, comment="%s + Ck-1" % name))
+    self.a2aDivClusterRows(kernel, module, reg, reg, vgprRes, "ceil(%s / Ck)" % name)
+    module.add(SMulI32(dst=sgpr(reg), src0=sgpr(reg), src1=ck,
+                       comment="%s up to a cluster row" % name))
+
+  def a2aBatchCount(self, kernel, module, iB, numCu, acc, bHi, lo, vgprRes, ww):
+    """A2ABlockCount = min(ceil((iB+1) * numCu / F) up to a cluster row, numTokenBlocks) - lo."""
     module.add(SMulI32(dst=sgpr(acc), src0=sgpr(iB), src1=sgpr(numCu), comment="iB * numCu"))
     module.add(SAddU32(dst=sgpr(acc), src0=sgpr(acc), src1=sgpr(numCu),
                        comment="(iB+1) * numCu"))
@@ -10685,6 +10739,8 @@ class KernelWriterAssembly(KernelWriter):
     module.add(scalarUInt24DivideAndRemainder(qReg=bHi, dReg=acc, divReg="NumWorkGroups0",
         rReg=-1, tmpVgprRes=vgprRes, wavewidth=ww, doRemainder=False,
         comment="bHi = ceil((iB+1) * numCu / F)"))
+    if self.a2aClusterRows(kernel) > 1:
+      self.a2aUpToClusterRow(kernel, module, bHi, vgprRes, "bHi")
     module.add(SMinU32(dst=sgpr(bHi), src0=sgpr(bHi), src1=sgpr("NumWorkGroups1"),
                        comment="bHi = min(bHi, numTokenBlocks)"))
     module.add(SSubU32(dst=sgpr("A2ABlockCount"), src0=sgpr(bHi), src1=sgpr(lo),
@@ -10768,13 +10824,22 @@ class KernelWriterAssembly(KernelWriter):
                            comment="wrap s once at W"))
 
     peerGroups = kernel["A2APeerGroups"]
+    ck      = self.a2aClusterRows(kernel)
     tmpVgpr = self.vgprPool.checkOutAligned(4, 2, tag="a2aEnq_groupSeed")
-    with self.allocTmpSgpr(2, tag="a2aEnq_groupSeedSgpr") as tmpSgprInfo:
+    with self.allocTmpSgpr(3 if ck > 1 else 2, tag="a2aEnq_groupSeedSgpr") as tmpSgprInfo:
       wm1 = tmpSgprInfo.idx
       gk  = tmpSgprInfo.idx + 1
+      count = "A2ABlockCount"
+      if ck > 1:
+        count = tmpSgprInfo.idx + 2
+        module.add(SAddU32(dst=sgpr(count), src0=sgpr("A2ABlockCount"), src1=ck - 1,
+                           comment="blocks + Ck-1"))
+        self.a2aDivClusterRows(kernel, module, count, count,
+                               ContinuousRegister(idx=tmpVgpr, size=4),
+                               "count = the batch's cluster rows")
       if peerGroups == 0:
         module.add(SSubU32(dst=sgpr(wm1), src0=sgpr("A2AW"), src1=1, comment="W - 1"))
-        module.add(SAddU32(dst=sgpr(gk), src0=sgpr("A2ABlockCount"), src1=sgpr(wm1),
+        module.add(SAddU32(dst=sgpr(gk), src0=sgpr(count), src1=sgpr(wm1),
                            comment="count + W-1"))
         module.add(SSubU32(dst=sgpr(gk), src0=sgpr(gk), src1=1, comment="count + W-2"))
         module.add(scalarUInt24DivideAndRemainder(
@@ -10782,7 +10847,7 @@ class KernelWriterAssembly(KernelWriter):
             tmpVgprRes=ContinuousRegister(idx=tmpVgpr, size=4),
             wavewidth=kernel["WavefrontSize"], doRemainder=False,
             comment="GK = ceil(count / (W-1))"))
-        module.add(SAddU32(dst=sgpr(wm1), src0=sgpr("A2ABlockCount"), src1=sgpr(gk),
+        module.add(SAddU32(dst=sgpr(wm1), src0=sgpr(count), src1=sgpr(gk),
                            comment="count + GK"))
         module.add(SSubU32(dst=sgpr(wm1), src0=sgpr(wm1), src1=1, comment="count + GK - 1"))
         module.add(scalarUInt24DivideAndRemainder(
@@ -10791,15 +10856,15 @@ class KernelWriterAssembly(KernelWriter):
             wavewidth=kernel["WavefrontSize"], doRemainder=False,
             comment="non-empty groups = ceil(count / GK)"))
       elif peerGroups == 1:
-        gk = "A2ABlockCount"
+        gk = count
         module.add(SMovB32(dst=sgpr(size), src=1, comment="NG = 1"))
       else:
         module.add(SSubU32(dst=sgpr(wm1), src0=sgpr("A2AW"), src1=1, comment="W - 1"))
-        module.add(SMinU32(dst=sgpr(size), src0=sgpr(wm1), src1=sgpr("A2ABlockCount"),
+        module.add(SMinU32(dst=sgpr(size), src0=sgpr(wm1), src1=sgpr(count),
                            comment="min(W-1, count)"))
         module.add(SMinU32(dst=sgpr(size), src0=sgpr(size), src1=peerGroups,
                            comment="NG = min(W-1, count, A2APeerGroups)"))
-        module.add(SAddU32(dst=sgpr(gk), src0=sgpr("A2ABlockCount"), src1=sgpr(size),
+        module.add(SAddU32(dst=sgpr(gk), src0=sgpr(count), src1=sgpr(size),
                            comment="count + NG"))
         module.add(SSubU32(dst=sgpr(gk), src0=sgpr(gk), src1=1, comment="count + NG - 1"))
         module.add(scalarUInt24DivideAndRemainder(
@@ -10814,6 +10879,9 @@ class KernelWriterAssembly(KernelWriter):
                                 comment="cursor pair offset = %s * %u" % (rname, CURSOR_PAIR_BYTES)))
       module.add(VMovB32(dst=vgpr(vGK), src=sgpr(gk), comment="GK -> packet state"))
       module.add(VWritelaneB32(dst=vgpr(vGK), src0=sgpr(size), src1=1, comment="NG -> lane 1"))
+      if ck > 1:
+        module.add(VWritelaneB32(dst=vgpr(vGK), src0=sgpr(count), src1=2,
+                                 comment="cluster rows -> lane 2"))
     self.vgprPool.checkIn(tmpVgpr)
     self.a2aOneLane(kernel, module, lambda m: ring.emitSeedCursorsAndCache(
         m, self, peerGrp, "FusedCounterPtr", curOff, cached))
@@ -10947,34 +11015,64 @@ class KernelWriterAssembly(KernelWriter):
     module.add(SMinU32(dst=sgpr(row), src0=sgpr(row), src1=sgpr(nBlk),
                        comment="g = min(i + 1, NG): the group above this queue's first"))
     module.add(SMulI32(dst=sgpr(rowC), src0=sgpr(nBlk), src1=sgpr(gk), comment="NG * GK"))
-    module.add(SSubU32(dst=sgpr(rowC), src0=sgpr(rowC), src1=sgpr("A2ABlockCount"),
+    count = "A2ABlockCount"
+    if ck > 1:
+      count = nLeft
+      module.add(VReadlaneB32(dst=sgpr(count), src0=vgpr(vGK), src1=2, comment="cluster rows"))
+    module.add(SSubU32(dst=sgpr(rowC), src0=sgpr(rowC), src1=sgpr(count),
                        comment="s = NG * GK - count"))
     module.add(SSubU32(dst=sgpr(nBlk), src0=sgpr(nBlk), src1=sgpr(rowC),
                        comment="a = NG - s: the groups of GK blocks"))
     module.add(SMulI32(dst=sgpr(rowC), src0=sgpr(nBlk), src1=sgpr(gk), comment="a * GK"))
+    if ck > 1:
+      module.add(SMulI32(dst=sgpr(rowC), src0=sgpr(rowC), src1=ck, comment="cluster rows -> blocks"))
     module.add(SAddU32(dst=sgpr(rowC), src0=sgpr(rowC), src1=sgpr(loSgpr),
                        comment="first block of group a"))
     module.add(VWritelaneB32(dst=vgpr(vGK), src0=sgpr(rowC), src1=1,
                              comment="first block of group a -> lane 1"))
+    if ck > 1:
+      module.add(SMulI32(dst=sgpr(count), src0=sgpr(count), src1=ck, comment="cluster rows -> blocks"))
+      module.add(SAddU32(dst=sgpr(count), src0=sgpr(count), src1=sgpr(loSgpr),
+                         comment="end of the batch's last cluster row"))
+      module.add(VWritelaneB32(dst=vgpr(vGK), src0=sgpr(count), src1=2,
+                               comment="end of the batch's last cluster row -> lane 2"))
     module.add(SSubU32(dst=sgpr(nBlk), src0=sgpr(row), src1=sgpr(nBlk), comment="g - a"))
     module.add(SMaxI32(dst=sgpr(nBlk), src0=sgpr(nBlk), src1=0, comment="max(g - a, 0)"))
     module.add(SMulI32(dst=sgpr(row), src0=sgpr(row), src1=sgpr(gk), comment="g * GK"))
     module.add(SSubU32(dst=sgpr(row), src0=sgpr(row), src1=sgpr(nBlk),
                        comment="g * GK - max(g - a, 0)"))
+    if ck > 1:
+      module.add(SMulI32(dst=sgpr(row), src0=sgpr(row), src1=ck, comment="cluster rows -> blocks"))
     module.add(SAddU32(dst=sgpr(row), src0=sgpr(row), src1=sgpr(loSgpr),
                        comment="first block of group g"))
 
     module.add(gLoop)
-    module.add(SAddU32(dst=sgpr(nBlk), src0=sgpr(loSgpr), src1=sgpr("A2ABlockCount"),
-                       comment="bHi"))
+    if ck > 1:
+      module.add(VReadlaneB32(dst=sgpr(nBlk), src0=vgpr(vGK), src1=2,
+                              comment="end of the batch's last cluster row"))
+    else:
+      module.add(SAddU32(dst=sgpr(nBlk), src0=sgpr(loSgpr), src1=sgpr("A2ABlockCount"),
+                         comment="bHi"))
     module.add(SCmpEQU32(src0=sgpr(row), src1=sgpr(loSgpr), comment="after group 0?"))
     module.add(SCSelectB32(dst=sgpr(row), src0=sgpr(nBlk), src1=sgpr(row),
                            comment="end of this group, wrapping to the batch's top"))
     module.add(VReadlaneB32(dst=sgpr(nBlk), src0=vgpr(vGK), src1=1, comment="first block of group a"))
     module.add(SCmpGtU32(src0=sgpr(row), src1=sgpr(nBlk), comment="a group of GK - 1?"))
-    module.add(SSubBU32(dst=sgpr(nBlk), src0=sgpr(gk), src1=0, comment="blocks in this group"))
+    if ck > 1:
+      module.add(SSubBU32(dst=sgpr(nBlk), src0=sgpr(gk), src1=0, comment="cluster rows in this group"))
+      module.add(SMulI32(dst=sgpr(nBlk), src0=sgpr(nBlk), src1=ck, comment="cluster rows -> blocks"))
+    else:
+      module.add(SSubBU32(dst=sgpr(nBlk), src0=sgpr(gk), src1=0, comment="blocks in this group"))
     module.add(SSubU32(dst=sgpr(row), src0=sgpr(row), src1=sgpr(nBlk),
                        comment="first block of this group"))
+    if ck > 1:
+      module.add(SAddU32(dst=sgpr(rowC), src0=sgpr(loSgpr), src1=sgpr("A2ABlockCount"),
+                         comment="bHi"))
+      module.add(SAddU32(dst=sgpr(nBlk), src0=sgpr(nBlk), src1=sgpr(row), comment="end of this group"))
+      module.add(SMinU32(dst=sgpr(nBlk), src0=sgpr(nBlk), src1=sgpr(rowC),
+                         comment="min(end of this group, bHi)"))
+      module.add(SSubU32(dst=sgpr(nBlk), src0=sgpr(nBlk), src1=sgpr(row),
+                         comment="blocks in this group"))
 
     for h in range(subRounds):
       with self.allocTmpSgpr(3, alignment=2, tag="a2aEnq_flag") as tmpSgprInfo:

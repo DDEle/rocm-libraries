@@ -103,6 +103,8 @@ def emit(cluster_dim=None, wait=0):
 ENQUEUE_BEGIN = "fused-AG enqueue: begin"
 ENQUEUE_END = "fused-AG enqueue: end"
 ENQUEUE_SGPRS = ("WorkGroup0", "WorkGroup1", "FusedAGSrc", "FusedTokenTiles", "FusedNShard")
+WAIT_BEGIN = "fused-AG wait: begin"
+WAIT_END = "fused-AG wait: end"
 
 
 def f32(b):
@@ -189,7 +191,7 @@ class Kernel:
     def window(self, begin, end):
         """(first, last) index into `lines` of the instructions commented `begin` and `end`."""
         first = next(i for i, (code, c) in enumerate(self.lines) if code and c == begin)
-        last = next(i for i, (code, c) in enumerate(self.lines) if code and c == end)
+        last = next(i for i, (code, c) in enumerate(self.lines) if code and c.lstrip("/ ") == end)
         return first, last
 
     def wait_end(self, wait):
@@ -299,6 +301,7 @@ class World:
         self.m, self.n = self.n0 * kernel.mt0, self.n1 * kernel.mt1
         self.seg_bands, self.seg_n = seg_bands, self.n // world
         self.mem = {}
+        self.polled = []
         self.read = {}
         self._wgs = {}
         self._starts = defaultdict(list)
@@ -388,23 +391,27 @@ class World:
             assert self._step(None, rank, st, pc) == pc + 1, f"line {pc}: branch inside the remap"
         return {"s[sgpr%s]" % name: s[k.sreg("sgpr" + name)] for name in names}
 
-    def run_window(self, launch, rank, reg, window):
+    def run_window(self, launch, rank, reg, window, seed=None, states=None, limit=_SPIN_LIMIT):
         """Every wave of one work-group of `rank`, one after another, from line window[0] to window[1] of the
-        AGGemm kernel, from the remap's registers `reg`; the executed opcodes.  Fails unless EXEC is full
-        on reaching the last line."""
+        AGGemm kernel, from the remap's registers `reg`; the executed opcodes.  seed(wave, s, v) adds
+        registers; states collects the final state of each wave.  Fails unless EXEC is full on reaching the
+        last line."""
         k = self.k
         ops = []
         for wave in range(k.waves):
             s = {k.sreg("sgpr" + name): reg["s[sgpr%s]" % name] for name in ENQUEUE_SGPRS}
             s[k.sreg("sgprSizeJ")], s[k.sreg("sgprStrideB1J")] = self.n, self.ag_k
-            for name, value in (("KernArgAddress", self.kernarg(rank)), ("FusedCounterPtr", self.counters(rank))):
+            for name, value in (("KernArgAddress", self.kernarg(rank)), ("FusedCounterPtr", self.counters(rank)),
+                                ("AddressB", self.b(rank))):
                 s[k.sreg("sgpr" + name)], s[k.sreg("sgpr" + name) + 1] = value & M32, value >> 32
             v = {k.sreg("vgprSerial"): [wave * LANES + i for i in range(LANES)]}
+            if seed:
+                seed(wave, s, v)
             st = dict(s=s, v=v, scc=None, exec=M32, vcc=0, wave=wave, pending=[], busy={})
             pc, steps = window[0], 0
             while True:
                 steps += 1
-                if steps > _SPIN_LIMIT:
+                if steps > limit:
                     raise Hang(f"rank {rank} wave {wave}: {steps} instructions")
                 ins = k.decode(pc)
                 if ins:
@@ -413,6 +420,8 @@ class World:
                     assert st["exec"] == M32, f"rank {rank} wave {wave}: EXEC {st['exec']:#x} at the exit"
                     break
                 pc = self._step(launch, rank, st, pc)
+            if states is not None:
+                states.append(st)
         return ops
 
     def work_groups(self, rank):
@@ -607,6 +616,9 @@ class World:
                 st["vcc"] = mask
             else:
                 ws(a[0], mask)
+        elif op == "v_add_nc_u64":
+            for i in lanes:
+                wv64(a[0], i, rd64v(a[1], i) + rd64(a[2]) & (2 ** 64 - 1))
         elif op == "v_lshlrev_b64":
             for i in lanes:
                 wv64(a[0], i, rd64v(a[2], i) << (rd(a[1], i) & 63))
@@ -695,6 +707,8 @@ class World:
                 for d in range(a[1][2]):
                     self.mem[addr + 4 * d] = rd(a[1], i, d)
             elif op == "global_load_b32":
+                if mods.get("scope") == "SCOPE_SYS":
+                    self.polled.append(addr)
                 wv(a[0], i, self.mem.get(addr, 0))
             elif op == "global_atomic_inc_u32":
                 old, limit = self.mem.get(addr, 0), rd(a[2], i)

@@ -82,7 +82,8 @@ from .Components.LraTileAssignment import mx2dFreeOffset
 from .Components.GL2Prefetch import GL2PrefetchLoad
 from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.GlobalWriteBatch import GlobalWriteBatchWriter, emitFusedA2AGate, FusedA2ADirect, \
-    emitFusedA2ADirectPrologue, emitFusedRSGate, emitFusedRSRecvWait, fusedA2ALoadFlagBase, fusedRSRecvAdds
+    emitFusedA2ADirectPrologue, emitFusedRSGate, emitFusedRSRecvWait, emitFusedAGBandWait, fusedA2ALoadFlagBase, fusedA2ALoadFlagBaseByRank, \
+    fusedRSRecvAdds
 from .Components.Signature import FUSED_A2A_A2AGEMM_DONE_OFFSET, FUSED_A2A_A2AGEMM_FLAG_OFFSET, \
     FUSED_A2A_CURSOR_BYTES, FUSED_A2A_DRAIN_SEND, FUSED_A2A_LINE_BYTES, FUSED_A2A_MAX_RANKS, \
     PEER_GROUP_BYTES, fusedA2AKernArgLayout
@@ -11322,6 +11323,81 @@ class KernelWriterAssembly(KernelWriter):
       self.sgprPool.checkIn(reg)
     module.add(exitLbl)
     module.add(execMov(dst=EXEC(), src=-1, comment="fused-AG enqueue: end"))
+    return module
+
+  def agSetupBase(self, kernel, tPA, tPB):
+    """Wait for the band and add the B base delta to the B descriptor and the GL2 prefetch address."""
+    module = Module("agSetupBase")
+    if kernel["ProblemType"]["FusedA2A"] != "AGGemm":
+      return module
+    layout    = fusedA2AKernArgLayout()
+    fusedBase = self.states.fusedA2AKernArgBase
+    bpe       = int(tPB["bpeGR"])
+    ldb       = self.strideRef("B", tPB["tileIdx"])
+    nToken    = self.sizeRef(tPB["tileIdx"])
+    desc      = "tdmBGroup0"
+    shared    = self.tdmDescriptorSetOwner(kernel, "B") == "A"
+    if shared:
+      waves = tdmWavePartition(kernel, "B")[1]
+      assert self.isTdmWaveSeparated(kernel) and len({w % 2 for w in waves}) == 1 \
+          and len(waves) * 2 == kernel["NumWaves"], "AGGemm B base needs a wave-parity descriptor set"
+    else:
+      assert self.tdmPairOnEveryWave(kernel, tPA, tPB) or not self.isTdmWaveSeparated(kernel), "AGGemm B base needs A and B on every wave"
+
+    endLbl    = Label(self.labels.getNameInc("ag_setup_base_end"), "fused-AG wait: end")
+    remoteLbl = Label(self.labels.getNameInc("ag_setup_base_remote"), "")
+    applyLbl  = Label(self.labels.getNameInc("ag_setup_base_apply"), "")
+
+    module.add(SCmpEQU32(src0=sgpr("FusedNShard"), src1=nToken, comment="fused-AG wait: begin"))
+    module.add(SCBranchSCC1(labelName=endLbl.getLabelName(), comment="one rank: base unchanged"))
+    with self.allocTmpSgpr(10, alignment=4, tag="agSetupBase") as tmpSgprInfo:
+      flagBase, delta, tmp, rank, groupOff = (tmpSgprInfo.idx + i for i in (0, 4, 6, 8, 9))
+      module.add(SLoadB32(dst=sgpr(rank), base=sgpr("KernArgAddress", 2),
+                          soffset=hex(fusedBase + layout["FusedMyRank"]), comment="myRank"))
+      module.add(SWaitCnt(kmcnt=0, comment="wait myRank"))
+      module.add(SCmpLtI32(src0=sgpr("FusedAGSrc"), src1=0, comment="own segment?"))
+      module.add(SCBranchSCC0(labelName=remoteLbl.getLabelName(), comment="remote unit"))
+
+      module.addComment1("AG: local unit")
+      module.add(SMulI32(dst=sgpr(tmp), src0=sgpr(rank), src1=sgpr("FusedNShard"), comment="myRank * segN"))
+      module.addModuleAsFlatItems(self.s_mul_u64_u32(sgpr(delta), sgpr(delta + 1), sgpr(tmp), ldb,
+                                                     comment="myRank * segN * ldb"))
+      module.add(SLShiftLeftB64(dst=sgpr(delta, 2), src=sgpr(delta, 2), shiftHex=log2(bpe),
+                                comment="elements -> bytes"))
+      module.add(SSubU32(dst=sgpr(delta), src0=0, src1=sgpr(delta), comment="delta = -(segment offset) (lo)"))
+      module.add(SSubBU32(dst=sgpr(delta + 1), src0=0, src1=sgpr(delta + 1), comment="delta (hi)"))
+      module.add(SBranch(labelName=applyLbl.getLabelName(), comment="no wait"))
+
+      module.addComment1("AG: remote unit, wait for the band")
+      module.add(remoteLbl)
+      fusedA2ALoadFlagBaseByRank(module, self, flagBase, rank, groupOff)
+      module.add(SSubU32(dst=sgpr(delta), src0=sgpr(flagBase + 2), src1=sgpr("AddressB"),
+                         comment="gather buffer - AddressB (lo)"))
+      module.add(SSubBU32(dst=sgpr(delta + 1), src0=sgpr(flagBase + 3), src1=sgpr("AddressB+1"),
+                          comment="gather buffer - AddressB (hi)"))
+      module.add(SLShiftLeftB32(dst=sgpr(tmp), shiftHex=2, src=sgpr("FusedAGSrc"), comment="source * 4"))
+      module.add(SAddU32(dst=sgpr(flagBase), src0=sgpr(flagBase), src1=sgpr(tmp), comment="arrival word lo"))
+      module.add(SAddCU32(dst=sgpr(flagBase + 1), src0=sgpr(flagBase + 1), src1=0, comment="arrival word hi"))
+      emitFusedAGBandWait(module, self, flagBase, tmp)
+
+      module.add(applyLbl)
+      addend = delta
+      if shared:
+        oddB = self.a2aTdmCarriesB(kernel, module)
+        for i in range(2):
+          module.add(SCSelectB32(dst=sgpr(tmp + i), src0=sgpr(delta + i) if oddB else 0,
+                                 src1=0 if oddB else sgpr(delta + i), comment="delta on the waves that carry B"))
+        addend = tmp
+      module.add(SAddU32(dst=sgpr("%s+2" % desc), src0=sgpr("%s+2" % desc), src1=sgpr(addend),
+                         comment="B base delta (lo)"))
+      module.add(SAddCU32(dst=sgpr("%s+3" % desc), src0=sgpr("%s+3" % desc), src1=sgpr(addend + 1),
+                          comment="B base delta (hi)"))
+      if kernel["PrefetchGL2"]:
+        comp = GL2PrefetchLoad.find(self)
+        for tp in self.gl2PrefetchTpList(kernel, tPA, tPB):
+          if tp["tensorChar"] == "B":
+            module.add(comp.addOffset(kernel, tp, delta, True))
+    module.add(endLbl)
     return module
 
   def a2aLoadFlagPtr(self, module, dst, tmp, rank, grp, who):

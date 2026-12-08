@@ -87,3 +87,109 @@ def test_fused_ag_gfx1250_enqueue():
 def test_fused_ag_gfx1250_cluster_enqueue(cluster_dim):
     for base, src, _err in _emit(1, cluster_dim):
         _check_enqueue(base, src, *cluster_dim)
+
+
+_WAIT_CASES = [(2, 1, 3), (4, 2, 2)]
+_PROBE_STEPS = 400
+_TYPE = 2 << 30
+
+
+def _check_wait(base, src, cs, ck):
+    kernel = L.Kernel(src, (cs, ck), gated=False)
+    enqueue = kernel.window(L.ENQUEUE_BEGIN, L.ENQUEUE_END)
+    wait = kernel.window(L.WAIT_BEGIN, L.WAIT_END)
+    band = kernel.mt1 * ck
+    desc = kernel.sreg("sgprtdmBGroup0") + 2
+    shared = kernel.sets["sgprtdmBGroup0"].startswith("sgprtdmAGroup0")
+    gl2 = kernel.sreg("vgprGL2PrefetchAddrB_0") if "vgprGL2PrefetchAddrB_0" in kernel.sets else None
+    for world, r_units, seg_bands in _WAIT_CASES:
+        machine = L.World(kernel, world, r_units, seg_bands, 3, ag_k=_K)
+        seg_rows = machine.seg_n
+        for rank in (0, world - 1):
+            enqueued = L.Launch()
+            units = [(wg0, wg1, machine.remap(rank, wg0, wg1, L.ENQUEUE_SGPRS))
+                     for wg1 in range(machine.n1) for wg0 in sorted({0, machine.n0 - 1})]
+            for _wg0, _wg1, reg in units:
+                machine.run_window(enqueued, rank, reg, enqueue)
+            machine.pump(enqueued)
+            words = [machine.flags(rank) + 4 * i for i in range(8)]
+            arrived = {a: machine.mem.get(a, 0) for a in words}
+
+            def run(reg, flags, limit=L._SPIN_LIMIT):
+                for a in words:
+                    machine.mem[a] = flags.get(a, 0)
+                tile = machine.b(rank) + reg["s[sgprWorkGroup1]"] * kernel.mt1 * _ROW_BYTES
+
+                def seed(wave, s, v):
+                    s[kernel.sreg("sgprWaveIdx")] = wave
+                    s[desc], s[desc + 1] = tile & L.M32, tile >> 32 | _TYPE
+                    if gl2 is not None:
+                        v[gl2], v[gl2 + 1] = [tile & L.M32] * L.LANES, [tile >> 32] * L.LANES
+
+                machine.polled.clear()
+                states = []
+                machine.run_window(L.Launch(), rank, reg, wait, seed, states, limit)
+                after = [(st["s"][desc] | (st["s"][desc + 1] & 0x1FFFFFF) << 32,
+                          st["v"][gl2][0] | st["v"][gl2 + 1][0] << 32 if gl2 is not None else None)
+                         for st in states]
+                return tile, after
+
+            def moved(where, tile, after, inside):
+                """The descriptor address of the waves that carry B, which `inside` accepts; the GL2 prefetch
+                address of B equals it on every wave."""
+                carried = []
+                for wave, (addr, _prefetch) in enumerate(after):
+                    if shared and wave % 2 == 0:
+                        assert addr == tile, f"{where}: wave {wave} descriptor moved"
+                    else:
+                        assert inside(addr), f"{where}: wave {wave} B descriptor {addr:#x}"
+                        carried.append(addr)
+                assert len(set(carried)) == 1, f"{where}: waves disagree on the B base"
+                assert gl2 is None or all(p == carried[0] for _a, p in after), f"{where}: GL2 prefetch of B"
+
+            for wg0, wg1, reg in units:
+                src_rank = reg["s[sgprFusedAGSrc]"]
+                where = f"Kernel {base!r} W={world} rank={rank} unit {(wg0, wg1)}"
+                rows = kernel.mt1 * _ROW_BYTES
+                if src_rank > L.M32 >> 1:
+                    tile, after = run(reg, {})
+                    assert not machine.polled, f"{where}: local unit polls"
+                    own = machine.b(rank)
+                    moved(where, tile, after, lambda a: own <= a and a + rows <= own + seg_rows * _ROW_BYTES)
+                    continue
+                tile, after = run(reg, dict.fromkeys(words, L.M32))
+                polled = set(machine.polled)
+                assert len(polled) == 1, f"{where}: polled {polled}"
+                word = polled.pop()
+                with pytest.raises(L.Hang):
+                    run(reg, {word: 0}, _PROBE_STEPS)
+                bit = 0
+                for k in range(5):
+                    full = sum(1 << b for b in range(32) if b >> k & 1)
+                    try:
+                        run(reg, {word: full}, _PROBE_STEPS)
+                        bit |= 1 << k
+                    except L.Hang:
+                        pass
+                run(reg, {word: 1 << bit}, _PROBE_STEPS)
+                with pytest.raises(L.Hang):
+                    run(reg, {word: ~(1 << bit) & L.M32}, _PROBE_STEPS)
+                packets = enqueued.queues[(rank, src_rank)]
+                match = [i for i in range(0, len(packets), 2) if packets[i + 1] == ("ATOMIC", word, 1 << bit)]
+                assert len(match) == 1, f"{where}: waits on bit {bit} of {word:#x}, no such ATOMIC"
+                copy = packets[match[0]][1]
+                assert copy["rect_y"] == band
+                end = copy["dst"] + band * _ROW_BYTES
+                moved(where, tile, after, lambda a: copy["dst"] <= a and a + rows <= end)
+            for a in words:
+                machine.mem[a] = arrived[a]
+
+
+def test_fused_ag_gfx1250_wait_matches_enqueue():
+    for base, src, _err in _emit(0, None):
+        _check_wait(base, src, 1, 1)
+
+
+def test_fused_ag_gfx1250_cluster_wait_matches_enqueue():
+    for base, src, _err in _emit(1, [2, 4]):
+        _check_wait(base, src, 2, 4)

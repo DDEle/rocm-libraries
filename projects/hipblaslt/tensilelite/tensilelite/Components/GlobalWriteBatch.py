@@ -427,6 +427,18 @@ def emitFusedRSRecvWait(module, kw):
   kw.sgprPool.checkIn(flagBase)
   return rankW, delta
 
+def emitFusedAGBandWait(module, kw, flagBase, tmp):
+  """Wave 0 waits for the arrival bit of this work-group's band in the word at SGPR pair flagBase, then all
+  waves barrier. tmp is a 2-aligned SGPR pair."""
+  assert kw.states.kernel["WavefrontSize"] == 32, "FusedA2A=AGGemm needs wave32"
+  labels = tuple(Label(kw.labels.getNameInc("fusedAG_wait_" + name), "") for name in ("poll", "arrived", "sync"))
+
+  def prepare(m):
+    m.add(SMovB32(dst=EXEC(), src=1, comment="fused-AG: lane 0 polls"))
+    fusedRSBandBit(m, tmp, fusedRSBand(m, tmp + 1, kw.states.kernel["ClusterDim"][1]), "FusedAGSrc")
+    return tmp
+  fusedRSWaitBand(module, kw, flagBase, tmp, prepare, labels, "fused-AG SDMA handshake sync: band arrived")
+
 def emitFusedA2ANShardLatch(module, kw, sgprName):
   """Latch AM/W into a persistent SGPR in the PROLOGUE.
 

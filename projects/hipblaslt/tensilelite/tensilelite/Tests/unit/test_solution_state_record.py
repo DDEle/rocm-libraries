@@ -300,6 +300,7 @@ def test_fixtures_cover_the_predicate_families():
         "GemmA2AShape",
         "GemmRSShape",
         "A2AGemmShape",
+        "AGGemmShape",
     ):
         assert any(kind in kinds for kinds in types.values()), f"no {kind} predicate"
     assert any(
@@ -390,6 +391,7 @@ def test_fixtures_cover_the_predicate_families():
     assert some(lambda s: problem(s).get("FusedA2A") == "GemmA2A"), "no GemmA2A"
     assert some(lambda s: problem(s).get("FusedA2A") == "A2AGemm"), "no A2AGemm"
     assert some(lambda s: problem(s).get("FusedA2A") == "GemmRS"), "no GemmRS"
+    assert some(lambda s: problem(s).get("FusedA2A") == "AGGemm"), "no AGGemm"
     bounds = [item["type"] for item in payloads["gfx950-plain-a2a-gemm-bounds"]["problem"]["value"]]
     assert bounds.index("SizeEqual") < bounds.index("A2AGemmShape"), bounds
 

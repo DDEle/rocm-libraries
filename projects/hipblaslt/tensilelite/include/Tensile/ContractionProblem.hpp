@@ -1446,7 +1446,7 @@ namespace TensileLite
         }
 
         // GemmA2A: [W][N][extent/W] recv in D's type. A2AGemm: [N][extent] gathered B in B's type.
-        // GemmRS: [W][N/W][M] in D's type.
+        // GemmRS: [W][N/W][M] in D's type. AGGemm: [W][N/W][K] in B's type.
         void setA2ABuf()
         {
             const size_t tokens = freeSizeB(0);
@@ -1461,6 +1461,17 @@ namespace TensileLite
                 return;
             }
             const size_t world = m_world;
+            if(m_fusedA2A == FusedA2A::AGGemm)
+            {
+                const size_t k    = boundSize(0);
+                const size_t segN = tokens / world;
+                m_tensors[ContractionProblemGemm::TENSOR::A2A_BUF]
+                    = {"a2aBuf",
+                       m_tensors[ContractionProblemGemm::TENSOR::B].dataType(),
+                       {k, segN, world},
+                       {1, k, k * segN}};
+                return;
+            }
             if(m_fusedA2A == FusedA2A::GemmRS)
             {
                 const size_t m    = freeSizeA(0);

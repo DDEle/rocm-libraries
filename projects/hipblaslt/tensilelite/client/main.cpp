@@ -88,6 +88,7 @@
 #include <numeric>
 #include <sstream>
 #include <string_view>
+#include <thread>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -318,6 +319,7 @@ namespace TensileLite
                 ("fused-a2a-drain-recv",     po::value<int>()->default_value(1), "Runtime drainRecv flag passed to the fused kernel (1=on): the kernel exits only once this card's recv buffer is complete.")
                 ("fused-a2a-drain-send",     po::value<int>()->default_value(1), "Runtime drainSend flag passed to the fused kernel (1=on): the kernel exits only once this card's engines have finished reading D[0:AM), so D can be reused on stream order alone. Independent of --fused-a2a-drain-recv.")
                 ("fused-a2a-sdma-rotate",    po::value<int>(), "Fused A2A, gfx942 and gfx950: move each remote peer SDMA queue this many steps along the even xGMI engines 2,4,...,14 from its KFD recommendation; nonzero requires 14 xGMI SDMA engines; the loopback queue uses engine 0. Ignored on other architectures, which spread the remote peer queues over the engines of the recommended mask, engine 0 included; a gfx1250 GemmA2A rank opens no queue to the ranks on its own card. Defaults to -1.")
+                ("fused-a2a-launch-delay",   po::value<std::string>()->default_value(""), "Fused A2A: <rank>:<microseconds>; in every launch round the host launches that rank's kernels last, after sleeping this long. Rank must exist in every selected problem. Empty: no delay.")
                 ("numa-bind",                po::value<int>(), "nonzero: the process allocates with MPOL_LOCAL (memory stays on the node it is first touched from, out of automatic NUMA balancing); 0: system default policy. Defaults to 1 with --fused-a2a, else 0.")
                 ("use-default-stream",       po::value<bool>()->default_value(false), "Use default Hip stream to run kernels.")
 
@@ -1043,6 +1045,23 @@ int main(int argc, const char* argv[])
         throw std::runtime_error("--world-filter applies only with --fused-a2a");
     if(!fusedA2A && args.count("fused-a2a-sdma-rotate"))
         throw std::runtime_error("--fused-a2a-sdma-rotate applies only with --fused-a2a");
+    int launchDelayRank = -1;
+    int launchDelayUs   = 0;
+    {
+        auto const& spec = args["fused-a2a-launch-delay"].as<std::string>();
+        if(!spec.empty())
+        {
+            if(!fusedA2A)
+                throw std::runtime_error("--fused-a2a-launch-delay applies only with --fused-a2a");
+            char        sep = 0;
+            std::string rest;
+            std::istringstream in(spec);
+            if(!(in >> launchDelayRank >> sep >> launchDelayUs) || sep != ':' || (in >> rest)
+               || launchDelayRank < 0 || launchDelayUs < 0)
+                throw std::runtime_error(concatenate(
+                    "--fused-a2a-launch-delay expects <rank>:<microseconds>, got '", spec, "'"));
+        }
+    }
 
     auto problems        = problemFactory.problems();
     int  firstProblemIdx = args["problem-start-idx"].as<int>();
@@ -1065,9 +1084,13 @@ int main(int argc, const char* argv[])
         const bool fusedA2ADirect
             = (fusedMode == FusedA2A::GemmA2A || fusedMode == FusedA2A::A2AGemm)
               && hardware->archName().find("gfx1250") != std::string::npos;
-        size_t world = 1;
+        size_t world    = 1;
+        size_t minWorld = std::numeric_limits<size_t>::max();
         for(int i : problemIdxs)
-            world = std::max<size_t>(world, problems[i]->world());
+        {
+            world    = std::max<size_t>(world, problems[i]->world());
+            minWorld = std::min<size_t>(minWorld, problems[i]->world());
+        }
         if(fusedA2A)
         {
             int deviceCount = 0;
@@ -1078,6 +1101,12 @@ int main(int argc, const char* argv[])
                                                      " devices, found ",
                                                      deviceCount,
                                                      ". Narrow them with --world-filter."));
+            if(launchDelayRank >= (int)minWorld)
+                throw std::runtime_error(
+                    concatenate("--fused-a2a-launch-delay: rank ",
+                                launchDelayRank,
+                                " is out of range for the smallest selected world ",
+                                minWorld));
         }
         int splitM = args["split-devices"].as<int>();
         if(splitM < 1)
@@ -1818,10 +1847,19 @@ int main(int argc, const char* argv[])
                                                      size_t              invocation) {
                                     const size_t launchNo = launchIdx;
                                     auto const&  launch   = kernels[launchIdx++ % kernels.size()];
-                                    for(size_t d = 0; d < active.size(); d++)
+                                    for(size_t i = 0; i < active.size(); i++)
                                     {
+                                        // The delayed rank launches last.
+                                        size_t d = i;
+                                        if(launchDelayRank >= 0)
+                                            d = i + 1 == active.size() ? (size_t)launchDelayRank
+                                                : i < (size_t)launchDelayRank ? i
+                                                                              : i + 1;
                                         auto&        ctx = *active[d];
                                         ScopedDevice device(ctx.deviceId);
+                                        if((int)d == launchDelayRank)
+                                            std::this_thread::sleep_for(
+                                                std::chrono::microseconds(launchDelayUs));
                                         if(startEvents)
                                             HIP_CHECK_EXC(ctx.adapter->launchKernels(
                                                 launch[d],

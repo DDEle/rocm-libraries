@@ -292,6 +292,13 @@ class ExactDict(Problem):
           raise RuntimeError("N=%d must be positive" % self.sizes[1])
         if self.sizes[1] % self.world != 0:
           raise RuntimeError("N=%d is not a multiple of world=%d" % (self.sizes[1], self.world))
+      elif mode == "AGGemm":
+        if self.a2aExtent is None:
+          self.a2aExtent = self.sizes[1]
+        if self.a2aExtent != self.sizes[1]:
+          raise RuntimeError("a2aExtent=%d must equal N=%d" % (self.a2aExtent, self.sizes[1]))
+        if self.sizes[1] % self.world != 0:
+          raise RuntimeError("N=%d is not a multiple of world=%d" % (self.sizes[1], self.world))
       else:
         if self.a2aExtent is None:
           self.a2aExtent = self.sizes[3]
@@ -573,6 +580,7 @@ _defaultProblemType = {
     # GemmA2A: the GEMM epilogue PUSHes the first AM feature columns to the peers.
     # A2AGemm: B's K shards are gathered from the peers into a2aBuf one shard at a time.
     # GemmRS: the epilogue PUSHes the peers' N segments and adds the W-1 received partial D's to its own.
+    # AGGemm: B holds this rank's N segment; the other ranks' segments are gathered into a2aBuf.
     "FusedA2A": "Disabled",
     # For kernels putting arguments in workspaces instead of kernel arguments, they can choose to support user arguments input instead.
     "SupportUserArgs": True,
@@ -594,7 +602,7 @@ _defaultProblemType = {
     "DataTypeMXSB": "E8",
 }
 
-FUSED_A2A_MODES = ("Disabled", "GemmA2A", "A2AGemm", "GemmRS")
+FUSED_A2A_MODES = ("Disabled", "GemmA2A", "A2AGemm", "GemmRS", "AGGemm")
 
 
 def isFusedA2A(problemType):
@@ -1593,6 +1601,8 @@ class ProblemType(Mapping):
       name.append("A2AGemm")
     if self["FusedA2A"] == "GemmRS":
       name.append("GemmRS")
+    if self["FusedA2A"] == "AGGemm":
+      name.append("AGGemm")
     if self["Sparse"]:
       if self["Sparse"] == 2:
         name.append("SPBML%d"%(self["MetadataLayout"]))

@@ -935,6 +935,28 @@ TEST(SolutionState, GemmRSShapeCarriesTilesClusterAndFieldWidths)
     EXPECT_NE(onlyDirect<GemmA2AShape>(gemmA2A->problemPredicate), nullptr);
 }
 
+TEST(SolutionState, AGGemmShapeCarriesTilesClusterAndFieldWidths)
+{
+    using Predicates::Contraction::AGGemmShape;
+    using Predicates::Contraction::GemmRSShape;
+
+    StateOptions options;
+    options.fusedA2A    = "AGGemm";
+    options.isa         = {12, 5, 0};
+    options.clusterDim  = {2, 4, 1};
+    auto        gfx1250 = build(options);
+    EXPECT_EQ(gfx1250->problemType.fusedA2A, FusedA2A::AGGemm);
+    auto const* shape = onlyDirect<AGGemmShape>(gfx1250->problemPredicate);
+    ASSERT_NE(shape, nullptr);
+    EXPECT_EQ(shape->value, (std::array<int64_t, 6>{32, 8, 2, 4, 16, 16}));
+    EXPECT_EQ(onlyDirect<GemmRSShape>(gfx1250->problemPredicate), nullptr);
+
+    options.fusedA2A = "GemmRS";
+    auto gemmRS      = build(options);
+    EXPECT_EQ(onlyDirect<AGGemmShape>(gemmRS->problemPredicate), nullptr);
+    EXPECT_NE(onlyDirect<GemmRSShape>(gemmRS->problemPredicate), nullptr);
+}
+
 TEST(SolutionState, GemmRSModeIsRead)
 {
     StateOptions options;

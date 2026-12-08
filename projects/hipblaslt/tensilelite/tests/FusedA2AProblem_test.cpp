@@ -449,7 +449,6 @@ namespace
 TEST(FusedA2AProblem, GemmRSModeRoundTrips)
 {
     EXPECT_EQ(static_cast<int>(FusedA2A::GemmRS), static_cast<int>(FusedA2A::A2AGemm) + 1);
-    EXPECT_EQ(static_cast<int>(FusedA2A::Count), static_cast<int>(FusedA2A::GemmRS) + 1);
     EXPECT_EQ(ToString(FusedA2A::GemmRS), "GemmRS");
     for(int i = 0; i < static_cast<int>(FusedA2A::Count); i++)
     {
@@ -501,7 +500,6 @@ TEST(GemmRSShape, DIsTwoBytes)
 
 TEST(GemmRSShape, NDividesIntoWorldBands)
 {
-    // W * MT1 * Ck = 4 * 256 * 2 = 2048.
     EXPECT_TRUE(rs256(rsProblem(8192, 3 * 2048, 4)));
     EXPECT_FALSE(rs256(rsProblem(8192, 3 * 2048 + 1024, 4)));
     // W = 3: 3 * 256 * 2 = 1536.
@@ -513,7 +511,6 @@ TEST(GemmRSShape, NDividesIntoWorldBands)
 
 TEST(GemmRSShape, MDividesIntoClusterTiles)
 {
-    // MT0 * Cs = 512.
     EXPECT_TRUE(rs256(rsProblem(8192 + 512, 16384, 4)));
     EXPECT_FALSE(rs256(rsProblem(8192 + 256, 16384, 4)));
     GemmRSShape const cs1({256, 256, 1, 2, 16, 16});
@@ -718,6 +715,191 @@ TEST(GemmRSShape, KernargFusedAMIsM)
         ASSERT_EQ((*it).second, sizeof(am));
         std::memcpy(&am, (*it).first, sizeof(am));
         EXPECT_EQ(am, mode == FusedA2A::GemmRS ? 3072u : 1024u);
+    }
+}
+
+namespace
+{
+    using Predicates::Contraction::AGGemmShape;
+
+    // AGGemmShape value: {MT0, MT1, Cs, Ck, pitch bits, rect_x bits}.
+    AGGemmShape const ag256({256, 256, 2, 2, 16, 16});
+
+    ContractionProblemGemm agProblem(size_t   M,
+                                     size_t   N,
+                                     uint32_t world,
+                                     size_t   batch = 1)
+    {
+        auto p = fusedProblem(M, N, M, world, N, batch);
+        p.setFusedA2A(FusedA2A::AGGemm);
+        return p;
+    }
+}
+
+TEST(FusedA2AProblem, AGGemmModeRoundTrips)
+{
+    EXPECT_EQ(static_cast<int>(FusedA2A::AGGemm), static_cast<int>(FusedA2A::GemmRS) + 1);
+    EXPECT_EQ(static_cast<int>(FusedA2A::Count), static_cast<int>(FusedA2A::AGGemm) + 1);
+    EXPECT_EQ(ToString(FusedA2A::AGGemm), "AGGemm");
+    FusedA2A           parsed{FusedA2A::Count};
+    std::istringstream in("AGGemm");
+    in >> parsed;
+    EXPECT_EQ(parsed, FusedA2A::AGGemm);
+}
+
+TEST(AGGemmShape, OnlyConstrainsAGGemm)
+{
+    auto indivisible = agProblem(8192, 3 * 1024, 4);
+    EXPECT_FALSE(ag256(indivisible));
+    indivisible.setFusedA2A(FusedA2A::GemmRS);
+    EXPECT_TRUE(ag256(indivisible));
+    indivisible.setFusedA2A(FusedA2A::Disabled);
+    EXPECT_TRUE(ag256(indivisible));
+}
+
+TEST(AGGemmShape, TP4QKVProjection)
+{
+    EXPECT_TRUE(ag256(agProblem(4608, 16384, 4)));
+    EXPECT_TRUE(ag256(agProblem(4608, 16384, 2)));
+    EXPECT_TRUE(ag256(agProblem(4608, 16384, 1)));
+}
+
+TEST(AGGemmShape, World)
+{
+    EXPECT_TRUE(ag256(agProblem(4608, 2048, 4)));
+    EXPECT_FALSE(ag256(agProblem(4608, 2048, 0)));
+}
+
+TEST(AGGemmShape, Batch)
+{
+    EXPECT_TRUE(ag256(agProblem(4608, 16384, 4, 1)));
+    EXPECT_FALSE(ag256(agProblem(4608, 16384, 4, 2)));
+}
+
+TEST(AGGemmShape, NDividesIntoWorldBands)
+{
+    EXPECT_TRUE(ag256(agProblem(4608, 3 * 2048, 4)));
+    EXPECT_FALSE(ag256(agProblem(4608, 3 * 2048 + 1024, 4)));
+    AGGemmShape const ck1({256, 256, 2, 1, 16, 16});
+    EXPECT_TRUE(ck1(agProblem(4608, 3 * 2048 + 1024, 4)));
+}
+
+TEST(AGGemmShape, MDividesIntoClusterTiles)
+{
+    EXPECT_TRUE(ag256(agProblem(4608, 16384, 4)));
+    EXPECT_FALSE(ag256(agProblem(4608 + 256, 16384, 4)));
+    AGGemmShape const cs1({256, 256, 1, 2, 16, 16});
+    EXPECT_TRUE(cs1(agProblem(4608 + 256, 16384, 4)));
+}
+
+TEST(AGGemmShape, AtLeastOneBandPerSegment)
+{
+    EXPECT_TRUE(ag256(agProblem(4608, 2048, 4)));
+    EXPECT_FALSE(ag256(agProblem(4608, 0, 4)));
+}
+
+TEST(AGGemmShape, AtMost32BandsPerSegment)
+{
+    EXPECT_TRUE(ag256(agProblem(4608, 32 * 2048, 4)));
+    EXPECT_FALSE(ag256(agProblem(4608, 33 * 2048, 4)));
+}
+
+TEST(AGGemmShape, ExtentIsN)
+{
+    auto p = agProblem(4608, 16384, 4);
+    EXPECT_TRUE(ag256(p));
+    p.setFusedA2AExtent(4608);
+    EXPECT_FALSE(ag256(p));
+}
+
+TEST(AGGemmShape, BIsPackedAlongK)
+{
+    auto p = agProblem(4608, 16384, 4);
+    p.resetTensor(ContractionProblemGemm::TENSOR::B,
+                  rocisa::DataType::BFloat16,
+                  {2048, 16384, 1},
+                  {1, 2056, 2056 * 16384});
+    EXPECT_FALSE(ag256(p));
+    p.resetTensor(ContractionProblemGemm::TENSOR::B,
+                  rocisa::DataType::BFloat16,
+                  {2048, 16384, 1},
+                  {2, 2048, 2048 * 16384});
+    EXPECT_FALSE(ag256(p));
+}
+
+TEST(AGGemmShape, RowIsWholeCopyUnits)
+{
+    // K * 2 B % 16 != 0.
+    auto p = agProblem(4608, 16384, 4);
+    p.resetTensor(ContractionProblemGemm::TENSOR::B,
+                  rocisa::DataType::BFloat16,
+                  {2052, 16384, 1},
+                  {1, 2052, 2052 * 16384});
+    EXPECT_FALSE(ag256(p));
+}
+
+TEST(AGGemmShape, RowFitsThePitchAndRectXFields)
+{
+    AGGemmShape const pitch9({256, 256, 2, 2, 9, 16});
+    AGGemmShape const pitch8({256, 256, 2, 2, 8, 16});
+    AGGemmShape const rectX9({256, 256, 2, 2, 16, 9});
+    AGGemmShape const rectX8({256, 256, 2, 2, 16, 8});
+    auto const        p = agProblem(4608, 16384, 4);
+    EXPECT_TRUE(pitch9(p));
+    EXPECT_FALSE(pitch8(p));
+    EXPECT_TRUE(rectX9(p));
+    EXPECT_FALSE(rectX8(p));
+}
+
+TEST(AGGemmShape, BandRowsFitTheRectYField)
+{
+    AGGemmShape const fits({256, 32768, 1, 2, 16, 16});
+    AGGemmShape const huge({256, 65536, 1, 2, 16, 16});
+    EXPECT_TRUE(fits(agProblem(4608, 2 * 65536, 2)));
+    EXPECT_FALSE(huge(agProblem(4608, 2 * 131072, 2)));
+}
+
+#ifdef TENSILE_YAML
+TEST(AGGemmShape, YamlRoundTrip)
+{
+    using Pointer = std::shared_ptr<Predicates::Predicate<ContractionProblemGemm>>;
+    auto read     = [](std::string const& text) {
+        Pointer           p;
+        llvm::yaml::Input in(text);
+        in >> p;
+        EXPECT_FALSE(in.error()) << text;
+        return p;
+    };
+    auto const  first = read("{type: AGGemmShape, value: [256, 128, 2, 4, 16, 16]}");
+    auto const* shape = dynamic_cast<AGGemmShape const*>(first.get());
+    ASSERT_NE(shape, nullptr);
+    EXPECT_EQ(shape->value, (std::array<int64_t, 6>{256, 128, 2, 4, 16, 16}));
+
+    std::string text;
+    {
+        llvm::raw_string_ostream stream(text);
+        llvm::yaml::Output       out(stream);
+        Pointer                  copy = first;
+        out << copy;
+    }
+    auto const  second = read(text);
+    auto const* again  = dynamic_cast<AGGemmShape const*>(second.get());
+    ASSERT_NE(again, nullptr) << text;
+    EXPECT_EQ(again->value, shape->value);
+}
+#endif
+
+TEST(AGGemmShape, SetA2ABufGathersBsSegmentsInBsType)
+{
+    for(uint32_t world : {1u, 2u, 4u})
+    {
+        auto               p    = agProblem(3072, 512, world);
+        size_t const       segN = 512 / world;
+        p.setA2ABuf();
+        auto const& gathered = p.tensors()[ContractionProblemGemm::TENSOR::A2A_BUF];
+        EXPECT_EQ(gathered.dataType(), p.b().dataType());
+        EXPECT_EQ(gathered.sizes(), (std::vector<size_t>{2048, segN, world})) << world;
+        EXPECT_EQ(gathered.strides(), (std::vector<size_t>{1, 2048, 2048 * segN})) << world;
     }
 }
 

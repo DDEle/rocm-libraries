@@ -3645,6 +3645,91 @@ namespace TensileLite
                 }
             };
 
+            // value is {MacroTile0, MacroTile1, ClusterDim[0], ClusterDim[1],
+            // COPY_SUBWIN pitch bits, rect_x bits}.
+            struct AGGemmShape : public Predicate_CRTP<AGGemmShape, ContractionProblemGemm>
+            {
+                enum
+                {
+                    HasIndex = false,
+                    HasValue = true
+                };
+                std::array<int64_t, 6> value;
+
+                static constexpr int64_t kRectYBits = 16;
+
+                AGGemmShape() = default;
+                AGGemmShape(std::array<int64_t, 6> value)
+                    : value(value)
+                {
+                }
+
+                static std::string Type()
+                {
+                    return "AGGemmShape";
+                }
+
+                bool fits(ContractionProblemGemm const& problem) const
+                {
+                    if(problem.fusedA2A() != FusedA2A::AGGemm)
+                        return true;
+                    const int64_t world = problem.world();
+                    const int64_t mt0 = value[0], mt1 = value[1], cs = value[2], ck = value[3];
+                    if(world <= 0 || mt0 <= 0 || mt1 <= 0 || cs <= 0 || ck <= 0)
+                        return false;
+                    for(size_t i = 0; i < problem.batchIndices().size(); i++)
+                        if(problem.batchSize(i) != 1)
+                            return false;
+                    auto const&   b        = problem.b();
+                    const int64_t m        = problem.freeSizeA(0);
+                    const int64_t n        = problem.freeSizeB(0);
+                    const int64_t k        = problem.boundSize(0);
+                    const int64_t bandSet  = world * mt1 * ck;
+                    const int64_t rowBytes = k * int64_t(b.elementBytes());
+                    return n >= bandSet && n % bandSet == 0 && n / bandSet <= 32
+                           && m % (mt0 * cs) == 0 && problem.fusedA2AExtent() == n
+                           && b.strides()[problem.boundIndices()[0].b] == 1
+                           && int64_t(b.strides()[problem.freeIndicesB()[0].i]) == k
+                           && rowBytes % 16 == 0 && rowBytes / 16 < (int64_t(1) << value[4])
+                           && rowBytes / 16 < (int64_t(1) << value[5])
+                           && mt1 * ck <= (int64_t(1) << kRectYBits);
+                }
+
+                bool operator()(ContractionProblemGemm const& problem) const override
+                {
+                    return fits(problem);
+                }
+
+                bool debugEval(ContractionProblemGemm const& problem,
+                               std::ostream&                 stream) const override
+                {
+                    bool               rv = fits(problem);
+                    std::ostringstream details;
+                    if(problem.fusedA2A() == FusedA2A::AGGemm)
+                    {
+                        auto const& b = problem.b();
+                        details << "world=" << problem.world()
+                                << " extent=" << problem.fusedA2AExtent()
+                                << " m=" << problem.freeSizeA(0) << " n=" << problem.freeSizeB(0)
+                                << " K=" << problem.boundSize(0) << " bpeB=" << b.elementBytes()
+                                << " MT0=" << value[0] << " MT1=" << value[1] << " Cs=" << value[2]
+                                << " Ck=" << value[3]
+                                << " strideBK=" << b.strides()[problem.boundIndices()[0].b]
+                                << " strideBN=" << b.strides()[problem.freeIndicesB()[0].i];
+                        for(size_t i = 0; i < problem.batchIndices().size(); i++)
+                            details << " batch=" << problem.batchSize(i);
+                        details << " (need world >= 1, extent == n, n % (world*MT1*Ck) == 0,"
+                                   " 1 <= n / (world*MT1*Ck) <= 32, m % (MT0*Cs) == 0,"
+                                   " strideBK == 1, strideBN == K, K*bpeB % 16 == 0,"
+                                   " K*bpeB/16 < 2^"
+                                << value[4] << ", K*bpeB/16 < 2^" << value[5]
+                                << ", MT1*Ck <= 2^" << kRectYBits << ", batch == 1)";
+                    }
+                    PredicateDebugger::printRow(stream, rv, this->type(), details.str());
+                    return rv;
+                }
+            };
+
             // value is the solution's DepthU * A2ASubRounds.
             struct A2AGemmShape : public Predicate_CRTP<A2AGemmShape, ContractionProblemGemm>
             {

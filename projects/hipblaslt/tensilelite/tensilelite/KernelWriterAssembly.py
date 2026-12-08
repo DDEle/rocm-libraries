@@ -5016,6 +5016,8 @@ class KernelWriterAssembly(KernelWriter):
 
     # Start of WGM algos
     sgprWGM = "WGM"
+    if kernel["ProblemType"]["FusedA2A"] == "AGGemm":
+      raise NotImplementedError("FusedA2A=AGGemm work-group remap is not implemented")
     if kernel["ProblemType"]["FusedA2A"] == "GemmRS":
       module.add(FusedRSWgRemap(self, kernel))
     elif len(kernel["SpaceFillingAlgo"]):

@@ -88,6 +88,10 @@ def _gemmRSType():
     return ProblemType({**_FUSED_CONFIG, "FusedA2A": "GemmRS", "UseBeta": False}, False)
 
 
+def _agGemmType():
+    return ProblemType({**_FUSED_CONFIG, "FusedA2A": "AGGemm", "UseBeta": False}, False)
+
+
 class TestA2AGemmExactDict:
     def test_extent_defaults_to_k(self):
         ps = _sizes(_a2aGemmType(), {"sizes": [3072, 2048, 1, 4096], "world": 4})
@@ -372,6 +376,11 @@ class TestProblemStrRoundTrip:
     def test_gemm_rs_keeps_world_and_extent(self):
         p = self._roundTrip(_gemmRSType(), {"sizes": [8192, 16384, 1, 2048], "world": 4})
         assert (p.world, p.a2aExtent) == (4, 8192)
+
+
+    def test_ag_gemm_keeps_world_and_extent(self):
+        p = self._roundTrip(_agGemmType(), {"sizes": [4608, 16384, 1, 8192], "world": 4})
+        assert (p.world, p.a2aExtent) == (4, 16384)
 
 
 class TestLibLogicToYamlA2AGemm:

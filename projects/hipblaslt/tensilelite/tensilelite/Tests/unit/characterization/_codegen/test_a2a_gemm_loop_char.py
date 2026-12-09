@@ -32,6 +32,7 @@ import pytest
 import yaml
 
 from config_harness import assert_assembles, assert_no_sgpr_hazards, emit_kernels_from_config
+from gl2_trace import kernel_info, sweep
 from tensilelite.Components.Signature import fusedA2AKernArgLayout
 
 pytestmark = pytest.mark.unit
@@ -623,3 +624,81 @@ def test_a2a_gemm_gfx950_golden(snapshot, group):
     )
     assert digest == snapshot
 
+
+
+_GL2_MI = {128: [16, 16, 32, 1, 1, 4, 4, 2, 2], 256: [16, 16, 32, 1, 1, 8, 8, 2, 2]}
+_GL2_CLUSTERS = [[1, 1], [2, 1], [2, 2], [1, 3], [3, 1], [3, 2]]
+# (MT, PGR, PrefetchGL2, ClusterDim, DepthU)
+_GL2_KEYS = [(mt, pgr, gl2, tuple(cl), 64) for mt in _GL2_MI for cl in _GL2_CLUSTERS
+             for pgr in (0, 1, 2) if pgr > 0 or cl == [1, 1] for gl2 in (1, 2)]
+_GL2_KEYS += [(128, pgr, 2, tuple(cl), 128) for cl in ([1, 1], [2, 2]) for pgr in (0, 1, 2)
+              if pgr > 0 or cl == [1, 1]]
+_GL2_SWITCHES = {0: {"exit"}, 1: {"exit", "skip"}, 2: {"exit", "skip", "prologue"}}
+
+
+def _gl2_sources(path, pins):
+    config = yaml.safe_load(open(_CONFIG_1250))
+    group = config["BenchmarkProblems"][0]
+    del group[1]
+    forks = group[1]["ForkParameters"]
+    group[1]["ForkParameters"] = [f for f in forks if not pins.keys() & f.keys()] + [{k: v} for k, v in pins.items()]
+    path.write_text(yaml.safe_dump(config))
+    sources = {}
+    for base, src, err in emit_kernels_from_config(str(path), limit=None, arch=_ARCH_1250):
+        assert err == 0, base
+        info = kernel_info(src)
+        sources[info["mt"], info["pgr"], info["gl2"], info["cluster"], info["depth_u"]] = src
+    return sources
+
+
+@pytest.fixture(scope="module")
+def gl2_sources(tmp_path_factory):
+    """(MT, PGR, PrefetchGL2, ClusterDim, DepthU) -> source of the gfx1250 A2AGemm kernel."""
+    root = tmp_path_factory.mktemp("a2a_gemm_gl2")
+    sources = _gl2_sources(root / "gl2.yaml", {
+        "MatrixInstruction": list(_GL2_MI.values()), "PrefetchGlobalRead": [0, 1, 2],
+        "PrefetchGL2": [1, 2], "ClusterDim": _GL2_CLUSTERS})
+    sources.update(_gl2_sources(root / "du128.yaml", {
+        "MatrixInstruction": [_GL2_MI[128]], "DepthU": [128], "PrefetchGlobalRead": [0, 1, 2],
+        "PrefetchGL2": [2], "ClusterDim": [[1, 1], [2, 2]]}))
+    assert sorted(sources) == sorted(_GL2_KEYS)
+    return sources
+
+
+@pytest.mark.parametrize("key", _GL2_KEYS, ids=lambda k: "MT%d-PGR%d-GL2%d-%dx%d-DU%d" % (*k[:3], *k[3], k[4]))
+def test_a2a_gemm_gfx1250_gl2_prefetch_trajectory(gl2_sources, key):
+    """Executes the kernel's scalar path through every segment switch. Each prefetch window lies in
+    the segment being read, no prefetch falls in a switch or in the pre-loop block after one, and the
+    K tile follows the plain GEMM's stream and then the clamped tile_init stream."""
+    found, kinds = sweep(gl2_sources[key])
+    assert not found, f"{len(found)} violations, first: {found[:3]}"
+    assert kinds == _GL2_SWITCHES[key[1]], f"switch positions taken: {sorted(kinds)}"
+
+
+def _mutate(src, name):
+    if name == "unclamped_tile_init":
+        out = re.sub(r"^s_min_u32 (s\d+), \1, s\d+\s+// <This", r"s_mov_b32 \1, \1 // <This", src, flags=re.M)
+    elif name == "one_tile_late":
+        out = re.sub(r"^(s_cmp_le_u32 s\[sgprLoopCounterL\], )(\w+)(\s+// counterL<=)",
+                     lambda m: m.group(1) + str(int(m.group(2), 0) - 1) + m.group(3), src, flags=re.M)
+        out = re.sub(r"^(s_sub_u32 s81, s82, )(\d+)(\s+// last K tile)",
+                     lambda m: m.group(1) + str(int(m.group(2)) - 1) + m.group(3), out, flags=re.M)
+    else:
+        line = "global_prefetch_b8 v[vgprGL2PrefetchAddrB_0-256], s[sgprGL2PrefetchBaseB:sgprGL2PrefetchBaseB+1] th:TH_LOAD_NT scope:SCOPE_SE\n"
+        out = re.sub(r"^(s_cbranch_scc1 label_A2ALastSegment.*\n)", lambda m: m.group(1) + line, src, flags=re.M)
+    assert out != src, name
+    return out
+
+
+@pytest.mark.parametrize("name, key, n", [
+    ("unclamped_tile_init", (128, 2, 2, (1, 1), 64), 2),
+    ("unclamped_tile_init", (128, 2, 2, (1, 1), 128), 1),
+    ("one_tile_late", (128, 2, 2, (1, 1), 64), 3),
+    ("one_tile_late", (128, 2, 2, (1, 1), 128), 3),
+    ("prefetch_before_flag", (128, 2, 2, (1, 1), 64), 3),
+    ("prefetch_before_flag", (128, 1, 2, (1, 1), 128), 3),
+    ("prefetch_before_flag", (128, 1, 1, (1, 1), 64), 3),
+])
+def test_a2a_gemm_gfx1250_gl2_prefetch_trajectory_detects_mutants(gl2_sources, name, key, n):
+    found, _kinds = sweep(_mutate(gl2_sources[key], name), ns=[n])
+    assert found, f"{name} at n={n} went unnoticed"

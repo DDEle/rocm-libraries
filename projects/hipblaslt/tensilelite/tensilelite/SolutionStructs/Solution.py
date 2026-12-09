@@ -3129,10 +3129,6 @@ class Solution(collections.abc.Mapping):
           reject(state, printRejectionReason,
                  "HalfPLR and TDMSplit with FusedA2A=A2AGemm are not implemented on gfx1250")
           return
-        if state["PrefetchGL2"]:
-          reject(state, printRejectionReason,
-                 "PrefetchGL2 with FusedA2A=A2AGemm is not implemented on gfx1250")
-          return
         if state["ClusterDim"] != [1, 1]:
           if state["ClusterAIDMapping"] != -1:
             reject(state, printRejectionReason,
@@ -3142,6 +3138,8 @@ class Solution(collections.abc.Mapping):
             reject(state, printRejectionReason,
                    "PrefetchGlobalRead=0 with ClusterDim and FusedA2A=A2AGemm is not implemented on gfx1250")
             return
+        if state["PrefetchGL2"]:
+          state["PrefetchGL2SAddr"] = True
       if not state["ProblemType"]["DataTypeB"].isBFloat16():
         reject(state, printRejectionReason, "FusedA2A=A2AGemm requires a bf16 B")
         return

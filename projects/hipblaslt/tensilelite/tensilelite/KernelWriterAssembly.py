@@ -10211,8 +10211,16 @@ class KernelWriterAssembly(KernelWriter):
       module.add(SSubU32(dst=sgpr("A2ATileBaseA+0"), src0=sgpr("SrdB+0"), src1=sgpr("AddressB+0"),
                          comment="B tile offset"))
       module.add(SSubBU32(dst=sgpr("A2ATileBaseA+1"), src0=sgpr("SrdB+1"), src1=sgpr("AddressB+1")))
+    gl2 = self.a2aGL2(kernel)
+    if gl2:
+      userB = self.vgprPool.checkOut(2, tag="a2aGL2UserB")
+      for i in range(2):
+        module.add(VMovB32(dst=vgpr(userB + i), src=sgpr("AddressB+%u" % i), comment="user B base"))
     module.add(self.a2aRebaseAddressB(kernel, tPB))
     module.add(self.a2aBatchSpan(kernel, tPB))
+    if gl2:
+      module.add(self.a2aGL2Bases(kernel, userB))
+      self.vgprPool.checkIn(userB)
     module.add(SAddU32(dst=sgpr("A2ATileBaseB+0"), src0=sgpr("AddressB+0"), src1=sgpr("A2ATileBaseA+0"),
                        comment="gathered B tile base"))
     module.add(SAddCU32(dst=sgpr("A2ATileBaseB+1"), src0=sgpr("AddressB+1"), src1=sgpr("A2ATileBaseA+1")))
@@ -10237,6 +10245,15 @@ class KernelWriterAssembly(KernelWriter):
                          comment="rounds = 1 + (W-1) * S"))
     else:
       module.add(SMovB32(dst=sgpr("A2AShardCounter"), src=sgpr("A2AW"), comment="rounds = W"))
+    if gl2:
+      with self.allocTmpSgpr(4, alignment=2, tag="a2aGL2Round0") as tmpSgprInfo:
+        s = tmpSgprInfo.idx
+        for tP, alongK in ((tPA, True), (tPB, False)):
+          base = "GL2PrefetchBase%s" % tP["tensorChar"]
+          self.a2aShardOffset(kernel, module, tP, "A2AFeatIdx", alongK, s)
+          module.add(SAddU32(dst=sgpr(base), src0=sgpr(base), src1=sgpr(s + 2),
+                             comment="L2 prefetch of this rank's own shard"))
+          module.add(SAddCU32(dst=sgpr(base + "+1"), src0=sgpr(base + "+1"), src1=sgpr(s + 3)))
     return module
 
   def a2aPrePadB(self, kernel, tPB):
@@ -11526,6 +11543,9 @@ class KernelWriterAssembly(KernelWriter):
       else:
         module.add(self.a2aSegmentSrd(kernel, tPA, [("A2AFeatIdx", None)], stepBack))
 
+      if self.a2aGL2(kernel):
+        module.add(self.a2aGL2Segment(kernel, tPA, tPB, iters, prod))
+
       nxt = rank
       module.add(SAddU32(dst=sgpr(nxt), src0=sgpr("A2AShardIdx"), src1=1,
                          comment="next peer queue"))
@@ -11646,6 +11666,86 @@ class KernelWriterAssembly(KernelWriter):
       module.add(SCBranchSCC1(labelName=skipLabel.getLabelName(), comment=comment))
     module.add(self.a2aSwitchSegment(kernel, tPA, tPB, stepBack=False))
     module.add(contLabel)
+    return module
+
+  def a2aGL2(self, kernel):
+    """True for an A2AGemm kernel with L2 prefetch."""
+    return kernel["ProblemType"]["FusedA2A"] == "A2AGemm" and kernel["PrefetchGL2"] > 0
+
+  def a2aGL2EarlyStop(self, kernel, tPB):
+    """K tiles before a segment's end that an A2AGemm kernel leaves out of the L2 prefetch:
+    those where the prefetches of a tile row of B, GlobalPrefetchSize bytes each, could
+    reach past the row."""
+    if kernel["ProblemType"]["FusedA2A"] != "A2AGemm":
+      return 0
+    size     = self.states.regCaps["GlobalPrefetchSize"]
+    rowBytes = round(kernel["DepthU"] * tPB["bpeGR"])
+    return ceil(ceil(rowBytes / size) * size / rowBytes) - 1
+
+  def a2aGL2Bases(self, kernel, userB):
+    """Define A2AGL2Base<tc>, the L2 prefetch base of K tile 0 of shard 0: A's in the user's
+    A, B's in the gathered buffer AddressB points at, vgpr(userB, 2) holding the user's B."""
+    module = Module("a2aGL2Bases")
+    for tc in ("A", "B"):
+      module.add(self.defineSgpr("A2AGL2Base%s" % tc, 2, 2))
+    module.add(SMovB64(dst=sgpr("A2AGL2BaseA", 2), src=sgpr("GL2PrefetchBaseA", 2),
+                       comment="L2 prefetch base of A"))
+    with self.allocTmpSgpr(2, alignment=2, tag="a2aGL2Bases") as tmpSgprInfo:
+      old = tmpSgprInfo.idx
+      for i in range(2):
+        module.add(VReadfirstlaneB32(dst=sgpr(old + i), src=vgpr(userB + i), comment="user B base"))
+      module.add(SSubU32(dst=sgpr("A2AGL2BaseB+0"), src0=sgpr("GL2PrefetchBaseB+0"), src1=sgpr(old),
+                         comment="L2 prefetch offset of B"))
+      module.add(SSubBU32(dst=sgpr("A2AGL2BaseB+1"), src0=sgpr("GL2PrefetchBaseB+1"),
+                          src1=sgpr(old + 1)))
+    module.add(SAddU32(dst=sgpr("A2AGL2BaseB+0"), src0=sgpr("A2AGL2BaseB+0"), src1=sgpr("AddressB+0"),
+                       comment="L2 prefetch base of the gathered B"))
+    module.add(SAddCU32(dst=sgpr("A2AGL2BaseB+1"), src0=sgpr("A2AGL2BaseB+1"),
+                        src1=sgpr("AddressB+1")))
+    return module
+
+  def a2aGL2Segment(self, kernel, tPA, tPB, itersSgpr, tmpSgpr):
+    """Point the L2 prefetch at the segment being switched to, at K tile
+    min(PGR + PrefetchGL2 - 1 - iterations left of the old segment, iterations - 1 - early stop),
+    with the increments set again; nothing if that tile is negative. LoopCounterL already
+    counts the itersSgpr iterations; tmpSgpr, tmpSgpr + 1 scratch."""
+    module  = Module("a2aGL2Segment")
+    comp    = GL2PrefetchLoad.find(self)
+    stop    = self.a2aGL2EarlyStop(kernel, tPB)
+    lead    = kernel["PrefetchGlobalRead"] + kernel["PrefetchGL2"] - 1
+    tile    = tmpSgpr
+    last    = tmpSgpr + 1
+    keepLabel = Label(self.labels.getNameInc("A2AGL2Keep"), "")
+    module.add(SSubU32(dst=sgpr(last), src0=sgpr(itersSgpr), src1=1 + stop,
+                       comment="last K tile to prefetch"))
+    if stop:
+      module.add(SCmpLtI32(src0=sgpr(last), src1=0, comment="none?"))
+      module.add(SCBranchSCC1(labelName=keepLabel.getLabelName(), comment="keep the L2 prefetch where it is"))
+    module.add(SAddU32(dst=sgpr(tile), src0=sgpr(itersSgpr), src1=lead,
+                       comment="iterations + PGR + PrefetchGL2 - 1"))
+    module.add(SSubU32(dst=sgpr(tile), src0=sgpr(tile),
+                       src1=self.loopCounter(kernel, self.states.unrollIdx),
+                       comment="- LoopCounterL = K tile the loop prefetches from"))
+    module.add(SMinU32(dst=sgpr(tile), src0=sgpr(tile), src1=sgpr(last)))
+    with self.allocTmpSgpr(4, alignment=2, tag="a2aGL2Segment") as tmpSgprInfo:
+      s = tmpSgprInfo.idx
+      for tP, idx, alongK in ((tPA, "A2AFeatIdx", True), (tPB, "A2AShardIdx", False)):
+        tc   = tP["tensorChar"]
+        base = "GL2PrefetchBase%s" % tc
+        inc  = "GL2PrefetchInc%s" % tc
+        module.add(comp.setIncrement(self, kernel, tP))
+        self.a2aShardOffset(kernel, module, tP, idx, alongK, s)
+        module.add(SAddU32(dst=sgpr(base), src0=sgpr("A2AGL2Base%s" % tc), src1=sgpr(s + 2),
+                           comment="L2 prefetch of %s at the segment" % tc))
+        module.add(SAddCU32(dst=sgpr(base + "+1"), src0=sgpr("A2AGL2Base%s+1" % tc), src1=sgpr(s + 3)))
+        module.addModuleAsFlatItems(self.s_mul_u64_u32(sgpr(s), sgpr(s + 1), sgpr(tile), sgpr(inc),
+                                                       comment="K tile * increment"))
+        if comp.numIncSgpr(kernel) == 2:
+          module.add(SMulI32(dst=sgpr(s + 2), src0=sgpr(tile), src1=sgpr(inc + "+1")))
+          module.add(SAddU32(dst=sgpr(s + 1), src0=sgpr(s + 1), src1=sgpr(s + 2)))
+        module.add(SAddU32(dst=sgpr(base), src0=sgpr(base), src1=sgpr(s), comment="at the K tile"))
+        module.add(SAddCU32(dst=sgpr(base + "+1"), src0=sgpr(base + "+1"), src1=sgpr(s + 1)))
+    module.add(keepLabel)
     return module
 
   def a2aSecondCopyLabel(self, kernel, nta=0, ntb=0):
@@ -28818,7 +28918,8 @@ class KernelWriterAssembly(KernelWriter):
         mod.add(comp.calculateStartAddr(self, kernel, tp, kStartSgprName="StreamKLocalStart"))
       return mod
 
-    if not comp.isGSUEnabled(kernel):
+    # An A2AGemm kernel's prefetch takes no GSU chunk offset.
+    if not comp.isGSUEnabled(kernel) or self.a2aGL2(kernel):
       for tp in tpList:
         mod.add(comp.setIncrement(self, kernel, tp))
         mod.add(comp.calculateStartAddr(self, kernel, tp))

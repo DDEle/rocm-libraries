@@ -104,3 +104,66 @@ BenchmarkProblems:
           - Exact: {sizes: [3072, 2048, 1, 512], world: 4}
           - Exact: {sizes: [3072, 2048, 1, 512], world: 8}
           - Exact: {sizes: [256, 8448, 1, 4096], world: 2}
+    - # BenchmarkProblemSizeGroup - PrefetchGL2
+      InitialSolutionParameters:
+      BenchmarkCommonParameters:
+        - KernelLanguage: ["Assembly"]
+      ForkParameters:
+        - MatrixInstruction:
+          - [16, 16, 32, 1, 1, 4, 4, 2, 2]   # MT 128x128
+          - [16, 16, 32, 1, 1, 8, 8, 2, 2]   # MT 256x256
+        - PrefetchGlobalRead: [0, 1, 2]
+        - PrefetchGL2: [1, 2]
+        - PrefetchLocalRead: [1]
+        - DepthU: [64]
+        - WavefrontSize: [32]
+        - ScheduleIterAlg: [4]
+        - TDMInst: [3]
+        - ExpandPointerSwap: [false]
+        - 1LDSBuffer: [0]
+        - GlobalSplitU: [1]
+        - TileProcessingStrategy: ["None"]
+        - WorkGroupMapping: [1]
+        - StaggerU: [0]
+      BenchmarkJoinParameters:
+      BenchmarkFinalParameters:
+        - ProblemSizes:
+          - Exact: {sizes: [8192, 2048, 1, 8192], world: 4}
+          - Exact: {sizes: [8192, 2048, 1, 8192], world: 8}
+          - Exact: {sizes: [3072, 300, 1, 4096], world: 8}
+          # k_local = 64 and 128 at world 8: one and two iterations per segment.
+          - Exact: {sizes: [3072, 2048, 1, 512], world: 8}
+          - Exact: {sizes: [3072, 2048, 1, 1024], world: 8}
+          - Exact: {sizes: [256, 8448, 1, 4096], world: 2}
+    - # BenchmarkProblemSizeGroup - PrefetchGL2 with workgroup cluster
+      InitialSolutionParameters:
+      BenchmarkCommonParameters:
+        - KernelLanguage: ["Assembly"]
+      ForkParameters:
+        - MatrixInstruction:
+          - [16, 16, 32, 1, 1, 4, 4, 2, 2]   # MT 128x128
+          - [16, 16, 32, 1, 1, 8, 8, 2, 2]   # MT 256x256
+        - PrefetchGlobalRead: [1, 2]
+        - PrefetchGL2: [2]
+        - PrefetchLocalRead: [1]
+        - DepthU: [64]
+        - WavefrontSize: [32]
+        - ScheduleIterAlg: [4]
+        - TDMInst: [3]
+        - ExpandPointerSwap: [false]
+        - 1LDSBuffer: [0]
+        - GlobalSplitU: [1]
+        - TileProcessingStrategy: ["None"]
+        - WorkGroupMapping: [1]
+        - StaggerU: [0]
+        - ClusterDim: [[2, 1], [2, 2], [3, 2], [2, 4]]
+      BenchmarkJoinParameters:
+      BenchmarkFinalParameters:
+        - ProblemSizes:
+          - Exact: {sizes: [8192, 2048, 1, 8192], world: 8}
+          # 11 feature tiles and 7 token blocks at MT256, 22 and 13 at MT128.
+          - Exact: {sizes: [2816, 1664, 1, 4096], world: 4}
+          - Exact: {sizes: [3072, 2000, 1, 4096], world: 8}
+          - Exact: {sizes: [3072, 2048, 1, 512], world: 8}
+          - Exact: {sizes: [3072, 2048, 1, 1024], world: 8}
+          - Exact: {sizes: [256, 8448, 1, 4096], world: 2}

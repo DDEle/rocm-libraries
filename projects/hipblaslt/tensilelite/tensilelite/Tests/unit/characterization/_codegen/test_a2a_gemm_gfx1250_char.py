@@ -9,6 +9,7 @@ switch rebuilds the TDM descriptor's global address without waiting on the
 tensor loads, leaving the main loop as the plain GEMM's.
 """
 
+import copy
 import functools
 import os
 import re
@@ -19,6 +20,7 @@ import pytest
 import yaml
 
 from config_harness import assert_assembles, emit_kernels_from_config
+from gl2_trace import kernel_info
 
 pytestmark = pytest.mark.unit
 
@@ -185,9 +187,9 @@ def _cluster_barrier_problems(src):
     return problems
 
 
-def _switch_regions(src):
+def _switch_regions(src, through_next_load=False):
     """Loop exit through the last-segment label (both switches), and each prologue switch from
-    its last-segment test through the flag-ready label."""
+    its last-segment test through the flag-ready label, or through the tensor load after it."""
     lines = src.splitlines()
 
     def find(prefix, lo=0):
@@ -197,14 +199,17 @@ def _switch_regions(src):
     for i in range(find("label_LoopBeginL:")):
         if _SWITCH_START in lines[i]:
             begin = max(j for j in range(i) if "last segment?" in lines[j])
-            regions.append(lines[begin:find("label_A2AFlagReady", i)])
+            end = find("label_A2AFlagReady", i)
+            regions.append(lines[begin:find("tensor_load_to_lds", end) if through_next_load else end])
     return [_instructions("\n".join(r)) for r in regions]
 
 
 _CLUSTERS = (None, (2, 1), (3, 2), (2, 4))
 
 
-def _emit(config, cluster):
+def _emit(config, cluster, group=None):
+    if group is not None:
+        return emit_kernels_from_config(config, limit=None, arch=_ARCH, size_group_index=group)
     return emit_kernels_from_config(
         config, limit=8 if cluster is None else None, arch=_ARCH,
         size_group_index=0 if cluster is None else 1,
@@ -212,28 +217,49 @@ def _emit(config, cluster):
 
 
 @functools.cache
-def _a2a_kernels(cluster):
-    results = _emit(_CONFIG, cluster)
+def _config_path(group):
+    """The yaml of a size group; group 4 is a DepthU 128 PrefetchGL2 group that is not in it."""
+    if group != 4:
+        return _CONFIG
+    config = yaml.safe_load(open(_CONFIG))
+    flat = config["BenchmarkProblems"][0][3]
+    pins = {"MatrixInstruction": [[16, 16, 32, 1, 1, 4, 4, 2, 2]], "DepthU": [128],
+            "PrefetchGL2": [2], "ClusterDim": [[1, 1], [2, 2]]}
+    flat["ForkParameters"] = [f for f in flat["ForkParameters"] if not pins.keys() & f.keys()] + [
+        {k: v} for k, v in pins.items()]
+    config["BenchmarkProblems"][0].append(copy.deepcopy(flat))
+    path = os.path.join(tempfile.mkdtemp(), "du128.yaml")
+    with open(path, "w") as f:
+        yaml.safe_dump(config, f)
+    return path
+
+
+@functools.cache
+def _a2a_kernels(cluster, group=None):
+    results = _emit(_config_path(group) if group is not None else _CONFIG, cluster, group)
     assert len(results) >= 1, f"Expected >=1 kernel, got {len(results)}"
     return results
 
 
 @functools.cache
-def _plain_kernels(cluster):
+def _plain_kernels(cluster, group_index=None):
     """The same forks as plain GEMMs, with the knobs A2AGemm pins set to the pinned values."""
-    config = yaml.safe_load(open(_CONFIG))
+    config = yaml.safe_load(open(_config_path(group_index) if group_index is not None else _CONFIG))
     group = config["BenchmarkProblems"][0]
     group[0]["FusedA2A"] = "Disabled"
     for size_group in group[1:]:
         size_group["ForkParameters"] += [{"OptNoLoadLoop": [0]},
-                                         {"AssertSummationElementMultiple": [64]}]
+                                         {"AssertSummationElementMultiple": next(
+                                             (f["DepthU"] for f in size_group["ForkParameters"] if "DepthU" in f), [64])}]
+        if any("PrefetchGL2" in fork for fork in size_group["ForkParameters"]):
+            size_group["ForkParameters"].append({"PrefetchGL2SAddr": [True]})
         for size in size_group["BenchmarkFinalParameters"][0]["ProblemSizes"]:
             size["Exact"].pop("world", None)
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "plain.yaml")
         with open(path, "w") as f:
             yaml.safe_dump(config, f)
-        return _emit(path, cluster)
+        return _emit(path, cluster, group_index)
 
 
 @pytest.fixture(scope="module", params=_CLUSTERS,
@@ -372,7 +398,7 @@ def test_a2a_gemm_gfx1250_switch_rebuilds_the_descriptor(results):
 
 def _name_tokens(src):
     name = re.search(r"^\.globl (\S+)", src, re.M).group(1)
-    return set(name.split("_")) - {"A2AGemm", "AASR1"}
+    return set(name.split("_")) - {"A2AGemm", "AASR1"} | {"ClusterDim" + re.search(r"_CD(\d+_\d+)_", name).group(1)}
 
 
 def test_a2a_gemm_gfx1250_switch_selects_like_the_loop_increment(results):
@@ -462,3 +488,73 @@ def test_a2a_gemm_gfx1250_golden(snapshot):
 
 def test_a2a_gemm_gfx1250_cluster_golden(snapshot):
     assert [_digest(_a2a_kernels(c)) for c in _CLUSTERS[1:]] == snapshot
+
+
+_GL2_GROUPS = {"flat": 2, "cluster": 3, "du128": 4}
+
+
+@pytest.fixture(scope="module", params=_GL2_GROUPS, ids=list(_GL2_GROUPS))
+def gl2_group(request):
+    return _GL2_GROUPS[request.param]
+
+
+def _gl2_loop(src):
+    lines = src.splitlines()
+    begin = next(i for i, ln in enumerate(lines) if ln.startswith("label_openLoopL:"))
+    end = next(i for i, ln in enumerate(lines) if ln.startswith("label_LoopEndL:"))
+    return [("GL2CMP " if "counterL<=" in ln else "")
+            + re.sub(r"\blabel_\w+|\b([sv])\d+\b|([sv])\[\d+(:\d+)?\]", "R", ln.split("//")[0].strip())
+            for ln in _instructions("\n".join(lines[begin + 1:end])) if not ln.startswith(_SCHEDULER_FILL)]
+
+
+_GL2_COMPARE = "GL2CMP s_cmp_le_u32 s[sgprLoopCounterL], "
+
+
+def test_a2a_gemm_gfx1250_gl2_switches_hold_no_prefetch(gl2_group):
+    for base, src, _err in _a2a_kernels(None, gl2_group):
+        regions = _switch_regions(src, through_next_load=True)
+        assert len(regions) == 1 + (_pgr(src) == 2), f"Kernel {base!r}: {len(regions)} regions"
+        assert "global_prefetch_b8" in src, f"Kernel {base!r}: no L2 prefetch"
+        for region in regions:
+            bad = [ln for ln in region if ln.startswith("global_prefetch_b8")]
+            assert not bad, f"Kernel {base!r}: prefetch in a segment switch: {bad[:2]}"
+
+
+def test_a2a_gemm_gfx1250_gl2_switch_region_check_sees_a_prefetch():
+    results = _a2a_kernels(None, 2)
+    src = next(s for (_b, s, _e) in results if _pgr(s) == 2)
+    prefetch = "global_prefetch_b8 v0, s[64:65]\n"
+    for marker in ("label_A2AFlagReady", "label_A2AFlagReady_1"):
+        mutated = src.replace(f"\n{marker}:", f"\n{prefetch}{marker}:", 1)
+        assert mutated != src
+        assert any(ln.startswith("global_prefetch_b8")
+                   for region in _switch_regions(mutated, through_next_load=True) for ln in region)
+
+
+def test_a2a_gemm_gfx1250_gl2_loop_matches_plain_gemm_but_for_the_compare(gl2_group):
+    """Instructions between label_openLoopL and label_LoopEndL, scratch register numbers, labels
+    and comments normalised away, equal the plain GEMM's. The counterL compares match except that
+    their immediates are the plain GEMM's plus ceil(256 / (DepthU * bytes)) - 1."""
+    plain = {frozenset(_name_tokens(psrc)): (pbase, psrc)
+             for (pbase, psrc, _e) in _plain_kernels(None, gl2_group)}
+    for base, src, _err in _a2a_kernels(None, gl2_group):
+        pbase, psrc = plain[frozenset(_name_tokens(src))]
+        fused, ref = _gl2_loop(src), _gl2_loop(psrc)
+        e = -(-256 // (kernel_info(src)["depth_u"] * 2)) - 1
+        cmp_f = sorted(int(ln[len(_GL2_COMPARE):], 0) for ln in fused if ln.startswith(_GL2_COMPARE))
+        cmp_r = sorted(int(ln[len(_GL2_COMPARE):], 0) for ln in ref if ln.startswith(_GL2_COMPARE))
+        assert cmp_r and cmp_f == [x + e for x in cmp_r], f"Kernel {base!r}: compares {cmp_f} vs {cmp_r}"
+        fused = Counter(ln for ln in fused if not ln.startswith(_GL2_COMPARE))
+        ref = Counter(ln for ln in ref if not ln.startswith(_GL2_COMPARE))
+        assert fused == ref, (
+            f"Kernel {base!r}: main loop differs from {pbase!r}: +{dict(fused - ref)} -{dict(ref - fused)}")
+
+
+def test_a2a_gemm_gfx1250_gl2_fits_the_sgpr_file(gl2_group, capsys):
+    counts = {}
+    for base, src, err in _a2a_kernels(None, gl2_group):
+        assert err == 0, base
+        counts[base] = int(re.search(r"\.amdhsa_next_free_sgpr\s+(\d+)", src).group(1))
+    over = {b: c for b, c in counts.items() if c > 106}
+    assert not over, f"over 106 SGPRs: {over}"
+    print(f"group {gl2_group}: {len(counts)} kernels, max .amdhsa_next_free_sgpr {max(counts.values())}")

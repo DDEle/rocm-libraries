@@ -6602,7 +6602,7 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
           isDTVGRSecondBuf = True if isDTV and lc == 0 else False
           # loop body code generation
           finalLoop = lc == loopCopies - 1
-          if lc == 1 and kernel["ProblemType"]["FusedA2A"] == "A2AGemm":
+          if lc == 1 and kernel["ProblemType"]["FusedA2A"] == "A2AGemm" and not kernel["SuppressNoLoadLoop"]:
             loop.add(self.a2aSecondCopyLabel(kernel, nta, ntb))
           loop.add(self._loopBody( kernel, tensorParametersA, tensorParametersB, pack, packPre, lc, loopCopies, finalLoop, isDTVGRSecondBuf=isDTVGRSecondBuf, nta=nta, ntb=ntb ))
           if self.states.numItersPLR == 0 and not finalLoop:
@@ -6612,10 +6612,11 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
               self._dcpAdvanceTokens("Read")
 
       module.add(loop)
-      module.add(self.a2aNextSegment(kernel, tensorParametersA, tensorParametersB,
-                                     stepBack=kernel["PrefetchGlobalRead"] >= 2,
-                                     targetLabel=self.a2aLoopLabel(kernel, "LoopBegin", nta, ntb),
-                                     skipLabel=self.a2aLoopSkipLabel(kernel, nta, ntb)))
+      if not kernel["SuppressNoLoadLoop"]:
+        module.add(self.a2aNextSegment(kernel, tensorParametersA, tensorParametersB,
+                                       stepBack=kernel["PrefetchGlobalRead"] >= 2,
+                                       targetLabel=self.a2aLoopLabel(kernel, "LoopBegin", nta, ntb),
+                                       skipLabel=self.a2aLoopSkipLabel(kernel, nta, ntb)))
       module.add(self.emitHalfPlrPrefetchAcrossPersistentBlock(
           kernel, tensorParametersA, tensorParametersB))
 

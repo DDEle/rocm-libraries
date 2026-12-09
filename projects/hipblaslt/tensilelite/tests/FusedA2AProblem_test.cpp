@@ -287,7 +287,9 @@ TEST(FusedA2AClientProblemFactory, InvalidWorldOrExtentThrows)
                                           {true, {2}, {0}},
                                           {true, {2}, {3073}},
                                           {true, {2}, {4096}},
-                                          {false, {2}, {}}})
+                                          {false, {2}, {2048}},
+                                          {false, {0}, {}},
+                                          {false, {FUSED_A2A_MAX_RANKS + 1}, {}}})
     {
         auto args = factoryArgs(c.fused, c.worlds.size());
         setOption(args, "world", c.worlds);
@@ -302,6 +304,19 @@ TEST(FusedA2AClientProblemFactory, NonFusedKeepsDefaultWorld)
     Client::ClientProblemFactory factory(factoryArgs(false, 1));
     ASSERT_EQ(factory.problems().size(), 1u);
     EXPECT_EQ(gemmAt(factory, 0).world(), 1u);
+}
+
+TEST(FusedA2AClientProblemFactory, NonFusedAcceptsWorld)
+{
+    auto const plain = gemmAt(Client::ClientProblemFactory(factoryArgs(false, 1)), 0);
+    auto       args  = factoryArgs(false, 1);
+    setOption(args, "world", std::vector<int>{2});
+    Client::ClientProblemFactory factory(args);
+    auto const&                  p = gemmAt(factory, 0);
+    EXPECT_EQ(p.world(), 2u);
+    EXPECT_EQ(p.fusedA2A(), FusedA2A::Disabled);
+    EXPECT_EQ(p.fusedA2AExtent(), plain.fusedA2AExtent());
+    EXPECT_EQ(p.b().sizes(), plain.b().sizes());
 }
 
 namespace

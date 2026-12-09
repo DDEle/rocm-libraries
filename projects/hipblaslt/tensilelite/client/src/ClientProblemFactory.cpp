@@ -189,8 +189,21 @@ namespace TensileLite
                                                             : std::string(" must be >= 1")));
                 }
             }
-            else if(!m_worlds.empty() || !m_fusedA2AExtents.empty())
-                throw std::invalid_argument("world and fused-a2a-extent apply only with fused-a2a");
+            else
+            {
+                if(!m_fusedA2AExtents.empty())
+                    throw std::invalid_argument("fused-a2a-extent applies only with fused-a2a");
+                if(!m_worlds.empty() && m_worlds.size() != m_problemSizes.size())
+                    throw std::invalid_argument(concatenate("world needs one value per "
+                                                            "problem-size; got ",
+                                                            m_worlds.size(),
+                                                            " for ",
+                                                            m_problemSizes.size()));
+                for(int world : m_worlds)
+                    if(!fusedA2AWorldSizeValid(world))
+                        throw std::invalid_argument(concatenate(
+                            "world=", world, " is out of range [1, ", FUSED_A2A_MAX_RANKS, "]"));
+            }
 
             if(m_mxBlockA || m_mxBlockB)
             {
@@ -799,6 +812,8 @@ namespace TensileLite
                                     }
                                     rv.back().setA2ABuf();
                                 }
+                                else if(!m_worlds.empty())
+                                    rv.back().setWorld(m_worlds[i]);
                                 if(k < m_biasTypeArgs.size())
                                 {
                                     auto length

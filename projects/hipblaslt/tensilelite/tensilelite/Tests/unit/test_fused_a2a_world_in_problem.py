@@ -67,9 +67,15 @@ class TestExactDictWorld:
         with pytest.raises(RuntimeError, match="batch=2"):
             _sizes(_problemType(), {"sizes": [3072, 512, 2, 2048], "world": 2})
 
-    def test_non_fused_rejects_world(self):
-        with pytest.raises(RuntimeError, match="apply only to"):
-            _sizes(_problemType(FusedA2A="Disabled"), {"sizes": [3072, 512, 1, 2048], "world": 2})
+    def test_non_fused_accepts_world_but_not_extent(self):
+        assert _sizes(_unfused(), {"sizes": [3072, 512, 1, 2048], "world": 2}).exacts[0].world == 2
+        with pytest.raises(RuntimeError, match="applies only to"):
+            _sizes(_unfused(), {"sizes": [3072, 512, 1, 2048], "world": 2, "a2aExtent": 2048})
+
+    @pytest.mark.parametrize("world", [0, 9])
+    def test_non_fused_world_is_range_checked(self, world):
+        with pytest.raises(RuntimeError, match=r"world=%d must be in \[1, 8\]" % world):
+            _sizes(_unfused(), {"sizes": [3072, 512, 1, 2048], "world": world})
 
     def test_fused_rejects_exact_list(self):
         with pytest.raises(RuntimeError, match="Exact dict"):
@@ -122,6 +128,12 @@ class TestA2AGemmPipeline:
         problem = Problem(sizes=[3072, 2048, 1, 4096, 3072, 3072, 4096, 4096], world=4, a2aExtent=4096)
         params = CW.problemSizeParams(cpt, problem, [0])
         assert ("world", 4) in params and ("fused-a2a-extent", 4096) in params
+
+    def test_client_writes_world_for_plain_problem(self):
+        cpt = ContractionsProblemType.FromOriginalState(_unfused().state)
+        problem = Problem(sizes=[3072, 2048, 1, 4096, 3072, 3072, 4096, 4096], world=4)
+        params = dict(CW.problemSizeParams(cpt, problem, [0]))
+        assert params["world"] == 4 and "fused-a2a-extent" not in params
 
 
 class TestFusedProblemTypeRejects:

@@ -269,8 +269,8 @@ class ExactDict(Problem):
         raise RuntimeError ("specified size=%s does not have enough indices for problem (expected %d, got %d)" \
                 % (self.sizes, problemType["TotalIndices"], len(self.sizes)))
 
+    from ..Components.Signature import FUSED_A2A_MAX_RANKS
     if problemType and isFusedA2A(problemType):
-      from ..Components.Signature import FUSED_A2A_MAX_RANKS
       mode = problemType["FusedA2A"]
       if self.world is None:
         raise RuntimeError("FusedA2A=%s problem %s must set 'world'" % (mode, list(self.sizes)))
@@ -306,8 +306,10 @@ class ExactDict(Problem):
           raise RuntimeError("a2aExtent=%d must equal K=%d" % (self.a2aExtent, self.sizes[3]))
         if self.sizes[3] % self.world != 0:
           raise RuntimeError("K=%d is not a multiple of world=%d" % (self.sizes[3], self.world))
-    elif self.world is not None or self.a2aExtent is not None:
-      raise RuntimeError("'world' and 'a2aExtent' apply only to fused A2A problems")
+    elif self.a2aExtent is not None:
+      raise RuntimeError("'a2aExtent' applies only to fused A2A problems")
+    elif self.world is not None and not 1 <= self.world <= FUSED_A2A_MAX_RANKS:
+      raise RuntimeError("world=%d must be in [1, %d]" % (self.world, FUSED_A2A_MAX_RANKS))
 
 
 ################################################################################

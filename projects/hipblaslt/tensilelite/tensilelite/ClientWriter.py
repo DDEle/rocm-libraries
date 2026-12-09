@@ -706,8 +706,9 @@ def problemSizeParams(problemType, problem, factorDim):
         gatestrides[index.d] = sc[1]
       rv.append(('gate-strides', ",".join(map(str, gatestrides))))
 
-    if problemType.fusedA2A != 'Disabled':
+    if problem.world is not None:
       rv.append(('world', problem.world))
+    if problemType.fusedA2A != 'Disabled':
       rv.append(('fused-a2a-extent', problem.a2aExtent))
 
     return rv

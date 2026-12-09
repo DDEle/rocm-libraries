@@ -8249,7 +8249,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         hasMx and isgfx950) or \
        disableStaggerForMxPap or \
        kernel["UseSubtileImpl"] or \
-       clusterEnabled(kernel["ClusterDim"]):
+       clusterEnabled(kernel["ClusterDim"]) or \
+       (kernel["ProblemType"]["FusedA2A"] == "A2AGemm" and kernel["SuppressNoLoadLoop"]):
       self.states.staggerUCode = False
     
     self.states.tailloopInNllmaxUnit = 1

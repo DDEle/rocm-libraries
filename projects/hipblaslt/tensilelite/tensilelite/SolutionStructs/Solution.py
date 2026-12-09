@@ -3102,7 +3102,12 @@ class Solution(collections.abc.Mapping):
                "the election may fire early)" % fusedA2A)
         return
       mt0, mt1 = state["MacroTile0"], state["MacroTile1"]
-      if mt0 not in (128, 256) or mt1 not in (128, 256):
+      if fusedA2A == "AGGemm":
+        if mt0 not in (128, 256, 288) or mt1 not in (128, 256):
+          reject(state, printRejectionReason,
+                 "FusedA2A=AGGemm requires MacroTile0 in {128, 256, 288} and MacroTile1 in {128, 256}")
+          return
+      elif mt0 not in (128, 256) or mt1 not in (128, 256):
         reject(state, printRejectionReason,
                "FusedA2A=%s requires MacroTile0/1 in {128, 256}" % fusedA2A)
         return

@@ -78,13 +78,15 @@ def _check(base, src, cluster):
     assert sgpr <= _MAX_SGPR and vgpr <= _MAX_VGPR, f"{where}: {sgpr} SGPRs, {vgpr} VGPRs"
 
 
-def test_fused_ag_gfx1250_wait_codegen():
-    for base, src, _err in _emit(0, None):
+@pytest.mark.parametrize("group", [0, 2])
+def test_fused_ag_gfx1250_wait_codegen(group):
+    for base, src, _err in _emit(group, None):
         _check(base, src, False)
 
 
-def test_fused_ag_gfx1250_cluster_wait_codegen():
-    for base, src, _err in _emit(1, [2, 4]):
+@pytest.mark.parametrize("group", [1, 3])
+def test_fused_ag_gfx1250_cluster_wait_codegen(group):
+    for base, src, _err in _emit(group, [2, 4]):
         _check(base, src, True)
 
 
@@ -127,11 +129,13 @@ def _check_exit(base, src):
         f"{where}: done poll and clear")
 
 
-def test_fused_ag_gfx1250_exit_codegen():
-    for base, src, _err in _emit(0, None):
+@pytest.mark.parametrize("group", [0, 2])
+def test_fused_ag_gfx1250_exit_codegen(group):
+    for base, src, _err in _emit(group, None):
         _check_exit(base, src)
 
 
-def test_fused_ag_gfx1250_cluster_exit_codegen():
-    for base, src, _err in _emit(1, [2, 4]):
+@pytest.mark.parametrize("group", [1, 3])
+def test_fused_ag_gfx1250_cluster_exit_codegen(group):
+    for base, src, _err in _emit(group, [2, 4]):
         _check_exit(base, src)

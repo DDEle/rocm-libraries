@@ -81,7 +81,9 @@ def test_ag_gemm_rejects(_gp_gfx942, request, assembler, capsys, overrides, msg)
     ({"GlobalSplitU": 2}, "FusedA2A=AGGemm requires GlobalSplitU=1"),
     ({"TileProcessingStrategy": "StreamK", "WorkAssignment": "StaticGrid"},
      "FusedA2A=AGGemm requires TileProcessingStrategy=None"),
-    ({"mi": [16, 16, 32, 1, 1, 9, 8, 2, 2]}, "FusedA2A=AGGemm requires MacroTile0/1 in {128, 256}"),
+    ({"mi": [16, 16, 32, 1, 1, 2, 8, 2, 2]}, "FusedA2A=AGGemm requires MacroTile0 in {128, 256, 288}"),
+    ({"mi": [16, 16, 32, 1, 1, 10, 8, 2, 2]}, "FusedA2A=AGGemm requires MacroTile0 in {128, 256, 288}"),
+    ({"mi": [16, 16, 32, 1, 1, 8, 9, 2, 2]}, "FusedA2A=AGGemm requires MacroTile0 in {128, 256, 288} and MacroTile1 in {128, 256}"),
 ])
 def test_ag_gemm_shares_the_fused_gates(_gp_gfx942, request, assembler, capsys, overrides, msg):
     sol, out = _derive_ag(request, assembler, capsys, **overrides)
@@ -193,3 +195,19 @@ def test_ag_gemm_shape_takes_the_gemm_rs_shape_position(_gp_gfx942, request, ass
         rs, C.ProblemType.FromOriginalState(rs["ProblemType"]))]
     agTags = [p.tag for p in _compound(ag)]
     assert agTags == ["AGGemmShape" if t == "GemmRSShape" else t for t in rsTags]
+
+
+@pytest.mark.parametrize("cluster", [[1, 1], [2, 2], [4, 2], [2, 4]])
+def test_ag_gemm_mt288_is_accepted(_gp_gfx942, request, assembler, capsys, cluster):
+    sol, out = _derive_ag(request, assembler, capsys, ClusterDim=cluster,
+                          mi=[16, 16, 32, 1, 1, 9, 8, 2, 2])
+    assert sol.get("Valid") is True, f"expected accept, rejected with: {out!r}"
+    assert (sol["MacroTile0"], sol["MacroTile1"]) == (288, 256)
+    assert [p.value for p in _compound(sol) if p.tag == "AGGemmShape"] == [[288, 256, *cluster, 16, 16]]
+
+
+@pytest.mark.parametrize("mode", ["GemmA2A", "A2AGemm"])
+def test_mt288_stays_rejected_for_the_other_fused_modes(_gp_gfx942, request, assembler, capsys, mode):
+    sol, out = _derive_ag(request, assembler, capsys, mode=mode, mi=[16, 16, 32, 1, 1, 9, 8, 2, 2])
+    assert sol.get("Valid") is False
+    assert "FusedA2A=%s requires MacroTile0/1 in {128, 256}" % mode in out

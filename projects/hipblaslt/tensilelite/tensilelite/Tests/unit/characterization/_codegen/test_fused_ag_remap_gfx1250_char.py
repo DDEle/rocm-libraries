@@ -84,15 +84,17 @@ def _emit(group, cluster_dim):
     return results
 
 
-def test_fused_ag_gfx1250_wg_remap():
-    for base, src, _err in _emit(0, None):
+@pytest.mark.parametrize("group", [0, 2])
+def test_fused_ag_gfx1250_wg_remap(group):
+    for base, src, _err in _emit(group, None):
         assert_assembles(src, base)
         _check_remap(base, src, 1, 1)
 
 
 @pytest.mark.parametrize("cluster_dim", [[2, 2], [4, 2], [2, 4]])
-def test_fused_ag_gfx1250_cluster_wg_remap(cluster_dim):
-    for base, src, _err in _emit(1, cluster_dim):
+@pytest.mark.parametrize("group", [1, 3])
+def test_fused_ag_gfx1250_cluster_wg_remap(group, cluster_dim):
+    for base, src, _err in _emit(group, cluster_dim):
         assert_assembles(src, base)
         _check_remap(base, src, *cluster_dim)
 

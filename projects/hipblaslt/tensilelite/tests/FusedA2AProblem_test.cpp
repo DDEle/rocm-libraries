@@ -931,6 +931,19 @@ TEST(AGGemmShape, MDividesIntoClusterTiles)
     EXPECT_TRUE(cs1(agProblem(4608 + 256, 16384, 4)));
 }
 
+TEST(AGGemmShape, MDividesIntoClusterTilesOf288Rows)
+{
+    for(int64_t cs : {1, 2, 4})
+    {
+        AGGemmShape const ag288({288, 256, cs, 2, 16, 16});
+        EXPECT_TRUE(ag288(agProblem(4608, 16384, 4))) << cs;
+        EXPECT_FALSE(ag288(agProblem(3072, 16384, 4))) << cs;
+        EXPECT_EQ(ag288(agProblem(864, 16384, 4)), cs == 1) << cs;
+    }
+    AGGemmShape const ag256cs4({256, 256, 4, 2, 16, 16});
+    EXPECT_FALSE(ag256cs4(agProblem(4608, 16384, 4)));
+}
+
 TEST(AGGemmShape, AtLeastOneBandPerSegment)
 {
     EXPECT_TRUE(ag256(agProblem(4608, 2048, 4)));

@@ -80,14 +80,16 @@ def _check_enqueue(base, src, cs, ck):
                 assert machine.mem[machine.flags(rank) + 4 * src_rank] == (1 << seg_bands) - 1 & L.M32
 
 
-def test_fused_ag_gfx1250_enqueue():
-    for base, src, _err in _emit(0, None):
+@pytest.mark.parametrize("group", [0, 2])
+def test_fused_ag_gfx1250_enqueue(group):
+    for base, src, _err in _emit(group, None):
         _check_enqueue(base, src, 1, 1)
 
 
 @pytest.mark.parametrize("cluster_dim", [[2, 2], [2, 4]])
-def test_fused_ag_gfx1250_cluster_enqueue(cluster_dim):
-    for base, src, _err in _emit(1, cluster_dim):
+@pytest.mark.parametrize("group", [1, 3])
+def test_fused_ag_gfx1250_cluster_enqueue(group, cluster_dim):
+    for base, src, _err in _emit(group, cluster_dim):
         _check_enqueue(base, src, *cluster_dim)
 
 
@@ -103,7 +105,7 @@ def _check_wait(base, src, cs, ck):
     band = kernel.mt1 * ck
     desc = kernel.sreg("sgprtdmBGroup0") + 2
     shared = kernel.sets["sgprtdmBGroup0"].startswith("sgprtdmAGroup0")
-    gl2 = kernel.sreg("vgprGL2PrefetchAddrB_0") if "vgprGL2PrefetchAddrB_0" in kernel.sets else None
+    gl2 = [kernel.sreg(name) for name in sorted(kernel.sets) if name.startswith("vgprGL2PrefetchAddrB_")]
     for world, r_units, seg_bands in _WAIT_CASES:
         machine = L.World(kernel, world, r_units, seg_bands, 3, ag_k=_K)
         seg_rows = machine.seg_n
@@ -125,14 +127,14 @@ def _check_wait(base, src, cs, ck):
                 def seed(wave, s, v):
                     s[kernel.sreg("sgprWaveIdx")] = wave
                     s[desc], s[desc + 1] = tile & L.M32, tile >> 32 | _TYPE
-                    if gl2 is not None:
-                        v[gl2], v[gl2 + 1] = [tile & L.M32] * L.LANES, [tile >> 32] * L.LANES
+                    for g in gl2:
+                        v[g], v[g + 1] = [tile & L.M32] * L.LANES, [tile >> 32] * L.LANES
 
                 machine.polled.clear()
                 states = []
                 machine.run_window(L.Launch(), rank, reg, wait, seed, states, limit)
                 after = [(st["s"][desc] | (st["s"][desc + 1] & 0x1FFFFFF) << 32,
-                          st["v"][gl2][0] | st["v"][gl2 + 1][0] << 32 if gl2 is not None else None)
+                          [st["v"][g][0] | st["v"][g + 1][0] << 32 for g in gl2])
                          for st in states]
                 return tile, after
 
@@ -147,7 +149,7 @@ def _check_wait(base, src, cs, ck):
                         assert inside(addr), f"{where}: wave {wave} B descriptor {addr:#x}"
                         carried.append(addr)
                 assert len(set(carried)) == 1, f"{where}: waves disagree on the B base"
-                assert gl2 is None or all(p == carried[0] for _a, p in after), f"{where}: GL2 prefetch of B"
+                assert all(p == carried[0] for _a, ps in after for p in ps), f"{where}: GL2 prefetch of B"
 
             for wg0, wg1, reg in units:
                 src_rank = reg["s[sgprFusedAGSrc]"]
@@ -187,13 +189,15 @@ def _check_wait(base, src, cs, ck):
                 machine.mem[a] = arrived[a]
 
 
-def test_fused_ag_gfx1250_wait_matches_enqueue():
-    for base, src, _err in _emit(0, None):
+@pytest.mark.parametrize("group", [0, 2])
+def test_fused_ag_gfx1250_wait_matches_enqueue(group):
+    for base, src, _err in _emit(group, None):
         _check_wait(base, src, 1, 1)
 
 
-def test_fused_ag_gfx1250_cluster_wait_matches_enqueue():
-    for base, src, _err in _emit(1, [2, 4]):
+@pytest.mark.parametrize("group", [1, 3])
+def test_fused_ag_gfx1250_cluster_wait_matches_enqueue(group):
+    for base, src, _err in _emit(group, [2, 4]):
         _check_wait(base, src, 2, 4)
 
 
@@ -276,11 +280,13 @@ def _check_exit(src, cs, ck):
         _exit_scenario(kernel, 2, 1, 3, 1, channels=1)
 
 
-def test_fused_ag_gfx1250_back_to_back_exit():
-    for _base, src, _err in _emit(0, None):
+@pytest.mark.parametrize("group", [0, 2])
+def test_fused_ag_gfx1250_back_to_back_exit(group):
+    for _base, src, _err in _emit(group, None):
         _check_exit(src, 1, 1)
 
 
-def test_fused_ag_gfx1250_cluster_back_to_back_exit():
-    for _base, src, _err in _emit(1, [2, 4]):
+@pytest.mark.parametrize("group", [1, 3])
+def test_fused_ag_gfx1250_cluster_back_to_back_exit(group):
+    for _base, src, _err in _emit(group, [2, 4]):
         _check_exit(src, 2, 4)

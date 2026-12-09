@@ -95,8 +95,11 @@ def _check_exit(base, src):
     end = _first(lines, lambda ln: ln.startswith("label_ag_exit_tally_end:"), begin)
     drain = _first(lines, lambda ln: "// fused-AG drain: begin" in ln, end)
     drain_end = _first(lines, lambda ln: ln.startswith("label_ag_drain_end:"), drain)
-    tail = next(ln for ln in lines[drain_end + 1:] if not ln.startswith("s_prefetch_inst"))
-    assert tail.startswith("s_endpgm"), f"{where}: drain end"
+    tail = next(i for i in range(drain_end + 1, len(lines)) if not lines[i].startswith("s_prefetch_inst"))
+    assert lines[tail].startswith("s_endpgm"), f"{where}: drain end"
+    wait = _first(lines, lambda ln: "// fused-AG wait: begin" in ln)
+    ends = [i for i in range(wait, len(lines)) if lines[i].startswith("s_endpgm")]
+    assert ends == [tail], f"{where}: s_endpgm on lines {ends} bypasses the exit tally or the drain"
 
     to_end = [i for i, ln in enumerate(lines) if "label_KernelEnd" in ln and not ln.startswith("label_KernelEnd:")]
     assert to_end and min(to_end) > end, f"{where}: a branch to the kernel end precedes the tally"

@@ -3135,6 +3135,8 @@ class Solution(collections.abc.Mapping):
           return
       if _rejectFusedSegmentConfig(state, printRejectionReason, fusedA2A):
         return
+      state["OptNoLoadLoop"] = 0
+      state["SuppressNoLoadLoop"] = False
 
     if fusedA2A == "GemmRS":
       if not state["ProblemType"]["HighPrecisionAccumulate"]:

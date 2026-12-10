@@ -95,7 +95,7 @@ def _gemmRSType():
 
 
 def _agGemmType():
-    return ProblemType({**_FUSED_CONFIG, "FusedA2A": "AGGemm", "UseBeta": False}, False)
+    return ProblemType({**_FUSED_CONFIG, "FusedA2A": "AGGemm"}, False)
 
 
 class TestA2AGemmExactDict:

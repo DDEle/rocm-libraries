@@ -130,7 +130,7 @@ def test_ag_gemm_problem_type_predicates():
 _AG_CONFIG = {
     "OperationType": "GEMM", "DataType": "b", "DestDataType": "b", "ComputeDataType": "s",
     "HighPrecisionAccumulate": True, "TransposeA": True, "TransposeB": False,
-    "UseBeta": False, "Batched": True, "FusedA2A": "AGGemm",
+    "UseBeta": True, "Batched": True, "FusedA2A": "AGGemm",
 }
 
 

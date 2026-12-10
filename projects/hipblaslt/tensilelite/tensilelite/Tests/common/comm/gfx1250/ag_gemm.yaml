@@ -30,7 +30,7 @@ BenchmarkProblems:
       HighPrecisionAccumulate: True
       TransposeA: True
       TransposeB: False
-      UseBeta: False
+      UseBeta: True
       Batched: True
       FusedA2A: AGGemm
     - # BenchmarkProblemSizeGroup

@@ -375,7 +375,10 @@ namespace TensileLite
                                   << ownRounding->stats() << std::endl;
                         reference->d = reduced.data();
                     }
+                    if(m_fusedA2A == FusedA2A::GemmRS)
+                        m_gemmRSRank = card;
                     rv = validate(*problem, *reference, *result);
+                    m_gemmRSRank.reset();
 
                     // OutputPeerD: this card's D also holds the slice of every other card.
                     if(m_split != nullptr && problem->outputPeerD())
@@ -1027,7 +1030,29 @@ namespace TensileLite
                     throw std::runtime_error("Unrecognized output tensor.");
                 }
 
-                TensorDescriptor const* validationTensor = &tensor;
+                TensorDescriptor const*         validationTensor = &tensor;
+                size_t                          maxElements      = result.maxElements[i];
+                std::optional<TensorDescriptor> ownSegment;
+                if(m_gemmRSRank
+                   && static_cast<ContractionProblemGemm::TENSOR>(i)
+                          == ContractionProblemGemm::TENSOR::D)
+                {
+                    auto const [first, last]
+                        = gemmRSOwnSpan(problem, *m_gemmRSRank, problem.world());
+                    std::vector<size_t> sizes(tensor.sizes().begin(), tensor.sizes().end());
+                    sizes[problem.freeIndices()[1].d] = problem.freeSizeB(0) / problem.world();
+                    ownSegment.emplace(tensor.getName().c_str(),
+                                       tensor.dataType(),
+                                       sizes.begin(),
+                                       sizes.end(),
+                                       tensor.strides().begin(),
+                                       tensor.strides().end());
+                    validationTensor = &*ownSegment;
+                    const auto bytes = static_cast<size_t>(tensor.elementBytes());
+                    refPtr           = static_cast<char const*>(refPtr) + first * bytes;
+                    resPtr           = static_cast<char const*>(resPtr) + first * bytes;
+                    maxElements      = last - first;
+                }
 
                 if(Debug::Instance().printTensorInfo())
                     std::cout << "Validating tensor " << validationTensor->getName()
@@ -1056,7 +1081,7 @@ namespace TensileLite
                 rv &= checkResults(*validationTensor,
                     refPtr,
                     resPtr,
-                    result.maxElements[i],
+                    maxElements,
                     result.gpu,
                     validationStride,
                     threshold);

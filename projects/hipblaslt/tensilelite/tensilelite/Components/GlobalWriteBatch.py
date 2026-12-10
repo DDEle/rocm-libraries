@@ -26,7 +26,7 @@ from rocisa.container import SMEMModifiers, VOP3PModifiers, MUBUFModifiers, GLOB
   DPPModifiers, SDWAModifiers, replaceHolder, EXEC, VCC, vgpr, sgpr, ContinuousRegister, mgpr, MemTokenData
 from rocisa.enum import CvtType, HighBitSel, RoundType, SaturateCastType, SelectBit, CacheScope
 from rocisa.instruction import BufferAtomicAddF32, BufferAtomicCmpswapB32, \
-  BufferAtomicPkAddBF16, GlobalAtomicIncU32Saddr, GlobalLoadB32, GlobalStoreB32, SLoadB64, SLoadB128, \
+  BufferAtomicPkAddBF16, GlobalAtomicAddU32Saddr, GlobalAtomicIncU32Saddr, GlobalLoadB32, GlobalStoreB32, SLoadB64, SLoadB128, \
   BufferAtomicCmpswapB64, BufferStoreB16, BufferStoreB32, BufferStoreB64, BufferStoreB128, \
   DSBPermuteB32, FlatAtomicCmpswapB32, \
   SAddCU32, SAddU32, SAddU64, SAndB32, \
@@ -163,12 +163,13 @@ def emitFusedA2AGate(module, kw, localLabelName, amTilesSgpr=None):
     kw.sgprPool.checkIn(tmpS)
 
 class FusedA2ADirect:
-  """Registers and per-replay state of the gfx1250 GemmA2A direct stores (one PUSH replay)."""
-  def __init__(self, kw):
+  """Registers and per-replay state of the gfx1250 GemmA2A / GemmRS direct stores (one PUSH replay).
+  GemmRS (dstRank=False) keeps the destination rank in FusedRSDst."""
+  def __init__(self, kw, dstRank=True):
     self.srdRecv = kw.sgprPool.checkOutAligned(4, 4, tag="fusedA2A_dwSrdRecv", preventOverflow=False)
     self.dwStep = kw.sgprPool.checkOut(1, tag="fusedA2A_dwStep", preventOverflow=False)
     self.dwLane = kw.vgprPool.checkOut(1, tag="fusedA2A_dwLane")
-    self.dstRank = kw.sgprPool.checkOut(1, tag="fusedA2A_dwDstRank", preventOverflow=False)
+    self.dstRank = kw.sgprPool.checkOut(1, tag="fusedA2A_dwDstRank", preventOverflow=False) if dstRank else None
     self.labelBase = kw.labels.getNameInc("fusedA2A_dw")
     self.coldBlocks = []
     self.rowSum = 0
@@ -193,7 +194,11 @@ def emitFusedA2ADirectPrologue(module, kw, regs):
   """PUSH-entry prologue of the direct stores. DwStep = 0 unless peer_queueBuf[dst_rank] is
   null; then DwStep = n_shard*bpe, SrdRecv = the rows [w1*MT1, min(N, (w1+1)*MT1)) of slab
   src=my_rank in peer_bufPtr[dst_rank], and DwLane = ((coord1 - w1*MT1 - dst_rank)*n_shard
-  + coord0)*bpe. Leaves dst_rank in regs.dstRank and its peer group offset in FusedPeerGroupPtr."""
+  + coord0)*bpe. Leaves dst_rank in regs.dstRank and its peer group offset in FusedPeerGroupPtr.
+
+  GemmRS: dst_rank is FusedRSDst, FusedPeerGroupPtr is left alone, DwStep = M*bpe, SrdRecv = the MT1 token rows from
+  my_rank*segN + w1*MT1 - dst_rank*segN of peer_bufPtr[dst_rank], and
+  DwLane = ((coord1 - w1*MT1)*M + coord0)*bpe."""
   from .Signature import fusedA2AKernArgLayout
   from .SdmaRingEmitter import OFF_bufPtr, OFF_queueBuf, PEER_GROUP_BYTES
   assert OFF_queueBuf == OFF_bufPtr + 8
@@ -202,16 +207,20 @@ def emitFusedA2ADirectPrologue(module, kw, regs):
   mt1       = kw.states.kernel["MacroTile1"]
   log2bpe   = int(log2(kw.states.bpeCexternal))
   assert (kw.states.kernel["MacroTile0"] << log2bpe) % 128 == 0
+  rs = kw.states.kernel["ProblemType"]["FusedA2A"] == "GemmRS"
   srd, step, lane = regs.srdRecv, regs.dwStep, regs.dwLane
   endLabel = Label(regs.labelBase + "_pro_end", "fused-A2A: end of the direct-store prologue")
-  dstRank = regs.dstRank
+  dstRank = "FusedRSDst" if rs else regs.dstRank
+  pitch = "SizesFree+0" if rs else "FusedNShard"
   tmp = kw.sgprPool.checkOut(3, tag="fusedA2A_dwTmp", preventOverflow=False)
   module.addComment1("fused-A2A direct stores: DwStep != 0 iff peer_queueBuf[dst_rank] is null")
   module.add(SMovB32(dst=sgpr(step), src=0, comment="DwStep = 0"))
-  emitFusedA2ADstRankScan(module, kw, dstRank, "FusedNShard", tmp + 1)
-  module.add(SMulI32(dst=sgpr("FusedPeerGroupPtr"), src0=sgpr(dstRank), src1=PEER_GROUP_BYTES,
+  if not rs:
+    emitFusedA2ADstRankScan(module, kw, dstRank, "FusedNShard", tmp + 1)
+  group = tmp + 2 if rs else "FusedPeerGroupPtr"
+  module.add(SMulI32(dst=sgpr(group), src0=sgpr(dstRank), src1=PEER_GROUP_BYTES,
                      comment="dst_rank * %d (peer group stride)" % PEER_GROUP_BYTES))
-  module.add(SLoadB128(dst=sgpr(srd, 4), base=sgpr("KernArgAddress", 2), soffset=sgpr("FusedPeerGroupPtr"),
+  module.add(SLoadB128(dst=sgpr(srd, 4), base=sgpr("KernArgAddress", 2), soffset=sgpr(group),
                        smem=SMEMModifiers(offset=fusedBase + layout["peer_0_flagPtr"] + OFF_bufPtr),
                        comment="peer_bufPtr[dst_rank], peer_queueBuf[dst_rank]"))
   module.add(kw.argLoader.loadKernArg(tmp, "KernArgAddress",
@@ -221,22 +230,34 @@ def emitFusedA2ADirectPrologue(module, kw, regs):
   module.add(SCBranchSCC1(labelName=endLabel.getLabelName(), comment="queue -> no direct stores"))
   module.add(SLShiftLeftB32(dst=sgpr(tmp + 1), src=sgpr("WorkGroup1"), shiftHex=int(log2(mt1)),
                             comment=f"w1*MT1({mt1})"))
-  module.add(SSubU32(dst=sgpr(tmp + 2), src0=sgpr("SizesFree+1"), src1=sgpr(tmp + 1), comment="N - w1*MT1"))
-  module.add(SMinU32(dst=sgpr(tmp + 2), src0=sgpr(tmp + 2), src1=mt1, comment="rows of this tile"))
-  module.add(SLShiftLeftB32(dst=sgpr(step), src=sgpr("FusedNShard"), shiftHex=log2bpe,
-                            comment="DwStep = n_shard * bpe"))
-  module.add(SLShiftRightB32(dst=sgpr(srd + 2), src=sgpr("FusedNShard"), shiftHex=7 - log2bpe,
+  if not rs:
+    module.add(SSubU32(dst=sgpr(tmp + 2), src0=sgpr("SizesFree+1"), src1=sgpr(tmp + 1), comment="N - w1*MT1"))
+    module.add(SMinU32(dst=sgpr(tmp + 2), src0=sgpr(tmp + 2), src1=mt1, comment="rows of this tile"))
+  module.add(SLShiftLeftB32(dst=sgpr(step), src=sgpr(pitch), shiftHex=log2bpe,
+                            comment="DwStep = %s * bpe" % ("M" if rs else "n_shard")))
+  module.add(SLShiftRightB32(dst=sgpr(srd + 2), src=sgpr(pitch), shiftHex=7 - log2bpe,
                              comment="DwStep >> 7"))
-  module.add(SMulI32(dst=sgpr(srd + 2), src0=sgpr(srd + 2), src1=sgpr(tmp + 2),
-                     comment="num_records >> 7 = rows * DwStep >> 7"))
+  if rs:
+    module.add(SLShiftLeftB32(dst=sgpr(srd + 2), src=sgpr(srd + 2), shiftHex=int(log2(mt1)),
+                              comment=f"num_records >> 7 = MT1({mt1}) * DwStep >> 7"))
+  else:
+    module.add(SMulI32(dst=sgpr(srd + 2), src0=sgpr(srd + 2), src1=sgpr(tmp + 2),
+                       comment="num_records >> 7 = rows * DwStep >> 7"))
   module.add(SMovB32(dst=sgpr(srd + 3), src="Srd127_96", comment="Set bits 127_96 in SRD"))
-  module.add(SAddU32(dst=sgpr(tmp + 2), src0=sgpr(tmp + 1), src1=sgpr(dstRank), comment="w1*MT1 + dst_rank"))
-  module.add(VSubU32(dst=vgpr(lane), src0=vgpr(kw.vgprs.coord1), src1=sgpr(tmp + 2),
-                     comment="coord1 - w1*MT1 - dst_rank"))
-  module.add(VMulLOU32(dst=vgpr(lane), src0=vgpr(lane), src1=sgpr("FusedNShard"), comment="* n_shard"))
+  if rs:
+    module.add(VSubU32(dst=vgpr(lane), src0=vgpr(kw.vgprs.coord1), src1=sgpr(tmp + 1), comment="coord1 - w1*MT1"))
+  else:
+    module.add(SAddU32(dst=sgpr(tmp + 2), src0=sgpr(tmp + 1), src1=sgpr(dstRank), comment="w1*MT1 + dst_rank"))
+    module.add(VSubU32(dst=vgpr(lane), src0=vgpr(kw.vgprs.coord1), src1=sgpr(tmp + 2),
+                       comment="coord1 - w1*MT1 - dst_rank"))
+  module.add(VMulLOU32(dst=vgpr(lane), src0=vgpr(lane), src1=sgpr(pitch), comment="* %s" % ("M" if rs else "n_shard")))
   module.add(VAddU32(dst=vgpr(lane), src0=vgpr(lane), src1=vgpr(kw.vgprs.coord0), comment="+ coord0"))
   module.add(VLShiftLeftB32(dst=vgpr(lane), shiftHex=log2bpe, src=vgpr(lane), comment="DwLane (bytes)"))
-  module.add(SMulI32(dst=sgpr(tmp), src0=sgpr(tmp), src1=sgpr("SizesFree+1"), comment="my_rank * N"))
+  if rs:
+    module.add(SSubU32(dst=sgpr(tmp), src0=sgpr(tmp), src1=sgpr(dstRank), comment="my_rank - dst_rank"))
+    module.add(SMulI32(dst=sgpr(tmp), src0=sgpr(tmp), src1=sgpr("FusedNShard"), comment="* segN"))
+  else:
+    module.add(SMulI32(dst=sgpr(tmp), src0=sgpr(tmp), src1=sgpr("SizesFree+1"), comment="my_rank * N"))
   module.add(SAddU32(dst=sgpr(tmp), src0=sgpr(tmp), src1=sgpr(tmp + 1), comment="+ w1*MT1"))
   module.add(SMulHIU32(dst=sgpr(tmp + 2), src0=sgpr(tmp), src1=sgpr(step), comment="* DwStep (hi)"))
   module.add(SMulI32(dst=sgpr(tmp), src0=sgpr(tmp), src1=sgpr(step), comment="* DwStep (lo)"))
@@ -3889,6 +3910,52 @@ class GlobalWriteBatchWriter:
     for v in (vRet, vData, vOff):
       kw.vgprPool.checkIn(v)
 
+  def _emitFusedA2ADirectTail(self, module, myRankSgpr, flagBaseSgpr, tmpSgpr, peerFlag=True):
+    """The CU counterpart of _emitFusedA2AQueueTailAtomics for a dst_rank without a queue: one
+    system-scope atomic +1 each on peer_flagPtr[dst_rank][my_rank] (with peerFlag) and on this
+    card's outbound counter. flagBaseSgpr: 2 SGPRs, peer_flagPtr[dst_rank]; tmpSgpr: 1 scratch SGPR."""
+    from .Signature import FUSED_A2A_OUTBOUND_OFFSET
+    kw = self.parentWriter
+    flagAddrSgpr = kw.sgprPool.checkOutAligned(2, 2, tag="fusedA2A_hsDirectFlagAddr", preventOverflow=False)
+    if peerFlag:
+      self._fusedA2AComputeFlagAddr(module, flagBaseSgpr, myRankSgpr, flagAddrSgpr, tmpSgpr,
+                                    atomic="a global_atomic_inc_u32")
+      module.add(SMovB32(dst=sgpr(tmpSgpr), src=-1, comment="wrap limit 0xFFFFFFFF: plain +1"))
+      self._emitFusedA2ACounterInc(module, tmpSgpr, flagAddrSgpr, 0, "direct flag",
+                                   "peer_flagPtr[dst_rank][my_rank] += 1",
+                                   scope=CacheScope.SCOPE_SYS)
+    selfBaseSgpr = kw.sgprPool.checkOutAligned(4, 4, tag="fusedA2A_hsSelfBase", preventOverflow=False)
+    fusedA2ALoadFlagBaseByRank(module, kw, selfBaseSgpr, myRankSgpr, tmpSgpr)
+    module.add(SMovB32(dst=sgpr(tmpSgpr), src=-1, comment="wrap limit 0xFFFFFFFF: plain +1"))
+    self._emitFusedA2ACounterInc(module, tmpSgpr, selfBaseSgpr, FUSED_A2A_OUTBOUND_OFFSET,
+                                 "direct outbound", "peer_flagPtr[my_rank][outbound] += 1",
+                                 scope=CacheScope.SCOPE_SYS)
+    kw.sgprPool.checkIn(selfBaseSgpr)
+    kw.sgprPool.checkIn(flagAddrSgpr)
+
+  def _emitFusedRSDirectBandBit(self, module, myRankSgpr, flagBaseSgpr, tmpSgpr, bandSgpr):
+    """FusedRSWait=1, FusedRSDst without a queue: one system-scope global_atomic_add_u32 of the band's
+    bit (fusedRSBandBit) on peer_flagPtr[FusedRSDst][my_rank]. flagBaseSgpr: 2 SGPRs,
+    peer_flagPtr[FusedRSDst]; tmpSgpr: 2 scratch SGPRs."""
+    kw = self.parentWriter
+    flagAddrSgpr = kw.sgprPool.checkOutAligned(2, 2, tag="fusedRS_directFlagAddr", preventOverflow=False)
+    self._fusedA2AComputeFlagAddr(module, flagBaseSgpr, myRankSgpr, flagAddrSgpr, tmpSgpr,
+                                  atomic="a global_atomic_add_u32")
+    fusedRSBandBit(module, tmpSgpr + 1, bandSgpr, "FusedRSDst")
+    vOff  = kw.vgprPool.checkOut(1, tag="fusedRS_directBitOff")
+    vData = kw.vgprPool.checkOut(1, tag="fusedRS_directBitData")
+    vRet  = kw.vgprPool.checkOut(1, tag="fusedRS_directBitRet")
+    module.add(VMovB32(dst=vgpr(vOff), src=0, comment="no lane offset"))
+    module.add(VMovB32(dst=vgpr(vData), src=sgpr(tmpSgpr + 1), comment="band bit"))
+    module.add(GlobalAtomicAddU32Saddr(dst=vgpr(vRet), vaddr=vgpr(vOff), data=vgpr(vData),
+                                       saddr=sgpr(flagAddrSgpr, 2),
+                                       modifier=GLOBALModifiers(offset=0, scope=CacheScope.SCOPE_SYS),
+                                       comment="fused-RS: peer_flagPtr[FusedRSDst][my_rank] += band bit"))
+    module.add(SWaitCnt(vlcnt=0, comment="fused-RS: wait the band bit atomic return"))
+    for v in (vRet, vData, vOff):
+      kw.vgprPool.checkIn(v)
+    kw.sgprPool.checkIn(flagAddrSgpr)
+
   def _emitFusedA2AWave0Election(self, module, skipLabelName):
     """Elect wave 0 as the work-group's single writer, then narrow EXEC to lane 0.
 
@@ -4182,21 +4249,7 @@ class GlobalWriteBatchWriter:
       module.add(SBranch(labelName=skipReleaseLabel.getLabelName(),
                          comment="queue-tail ATOMICs submitted"))
       module.add(directFlagLabel)
-      flagAddrSgpr = kw.sgprPool.checkOutAligned(2, 2, tag="fusedA2A_hsDirectFlagAddr", preventOverflow=False)
-      self._fusedA2AComputeFlagAddr(module, flagBaseSgpr, myRankSgpr, flagAddrSgpr, tmpSgpr2,
-                                    atomic="a global_atomic_inc_u32")
-      module.add(SMovB32(dst=sgpr(tmpSgpr2), src=-1, comment="wrap limit 0xFFFFFFFF: plain +1"))
-      self._emitFusedA2ACounterInc(module, tmpSgpr2, flagAddrSgpr, 0, "direct flag",
-                                   "peer_flagPtr[dst_rank][my_rank] += 1",
-                                   scope=CacheScope.SCOPE_SYS)
-      selfBaseSgpr = kw.sgprPool.checkOutAligned(4, 4, tag="fusedA2A_hsSelfBase", preventOverflow=False)
-      fusedA2ALoadFlagBaseByRank(module, kw, selfBaseSgpr, myRankSgpr, tmpSgpr2)
-      module.add(SMovB32(dst=sgpr(tmpSgpr2), src=-1, comment="wrap limit 0xFFFFFFFF: plain +1"))
-      self._emitFusedA2ACounterInc(module, tmpSgpr2, selfBaseSgpr, FUSED_A2A_OUTBOUND_OFFSET,
-                                   "direct outbound", "peer_flagPtr[my_rank][outbound] += 1",
-                                   scope=CacheScope.SCOPE_SYS)
-      kw.sgprPool.checkIn(selfBaseSgpr)
-      kw.sgprPool.checkIn(flagAddrSgpr)
+      self._emitFusedA2ADirectTail(module, myRankSgpr, flagBaseSgpr, tmpSgpr2)
 
     module.add(skipReleaseLabel)
     # The PUSH path has already done its wave-0 election, so it jumps OVER the local
@@ -4484,8 +4537,10 @@ class GlobalWriteBatchWriter:
 
   def _emitFusedRSPush(self, module: Module):
     """PUSH-pass body, run by lane 0 of wave 0: counter1[band] elects the band's last WG, which submits
-    the COPY; counter2[FusedRSDst] elects the last COPY submitter, which puts the queue-tail ATOMICs."""
+    the COPY; counter2[FusedRSDst] elects the last COPY submitter, which puts the queue-tail ATOMICs.
+    With peer_queueBuf[FusedRSDst] null, CU atomics stand in for the band ATOMIC and the queue tail."""
     from .Signature import FUSED_A2A_COUNTER1_OFFSET, FUSED_A2A_COUNTER2_OFFSET, fusedA2AKernArgLayout
+    from .SdmaRingEmitter import OFF_queueBuf
     kw = self.parentWriter
     layout = fusedA2AKernArgLayout()
     fusedBase = kw.states.fusedA2AKernArgBase
@@ -4526,8 +4581,25 @@ class GlobalWriteBatchWriter:
 
     flagBaseSgpr = kw.sgprPool.checkOutAligned(4, 4, tag="fusedRS_flagBase", preventOverflow=False)
     fusedA2ALoadFlagBaseByRank(module, self.parentWriter, flagBaseSgpr, "FusedRSDst", "FusedPeerGroupPtr")
+    wait = self.kernel["FusedRSWait"]
+    directBandLabel = Label(kw.labels.getNameInc("fusedRS_direct_band"), "fused-RS: no queue to FusedRSDst -> no SDMA COPY")
+    bandDoneLabel = Label(kw.labels.getNameInc("fusedRS_band_done"), "")
+    directTailLabel = Label(kw.labels.getNameInc("fusedRS_direct_tail"), "fused-RS: no queue to FusedRSDst -> no queue tail")
+    dstQueueSgpr = kw.sgprPool.checkOutAligned(2, 2, tag="fusedRS_dstQueue", preventOverflow=False)
+    module.add(SLoadB64(dst=sgpr(dstQueueSgpr, 2), base=sgpr("KernArgAddress", 2), soffset=sgpr("FusedPeerGroupPtr"),
+                        smem=SMEMModifiers(offset=fusedBase + layout["peer_0_flagPtr"] + OFF_queueBuf),
+                        comment="fused-RS: peer_queueBuf[FusedRSDst]"))
+    module.add(SWaitCnt(kmcnt=0, comment="fused-RS: wait peer_queueBuf[FusedRSDst]"))
+    module.add(SCmpEQU64(src0=sgpr(dstQueueSgpr, 2), src1=0, comment="fused-RS: no queue to FusedRSDst?"))
+    module.add(SCBranchSCC1(labelName=directBandLabel.getLabelName(), comment="fused-RS: no queue -> no COPY"))
     self._emitFusedA2ASdmaIssue(module, "FusedRSDst", myRankSgpr, "FusedNShard",
                                 flagBaseSgpr, tmpSgpr, bandSgpr, mt1 * ck)
+    if wait == 1:
+      module.add(SBranch(labelName=bandDoneLabel.getLabelName(), comment="fused-RS: COPY submitted"))
+    module.add(directBandLabel)
+    if wait == 1:
+      self._emitFusedRSDirectBandBit(module, myRankSgpr, flagBaseSgpr, tmpSgpr, bandSgpr)
+      module.add(bandDoneLabel)
     if ck > 1:
       kw.sgprPool.checkIn(bandSgpr)
 
@@ -4549,9 +4621,14 @@ class GlobalWriteBatchWriter:
     module.add(SCBranchSCC0(labelName=notLastLabel.getLabelName(), comment="fused-RS: no -> no queue tail"))
     kw.sgprPool.checkIn(limit2Sgpr)
     kw.sgprPool.checkIn(counter2Sgpr)
-    self._emitFusedA2AQueueTailAtomics(module, "FusedRSDst", myRankSgpr, flagBaseSgpr, tmpSgpr,
-                                       peerFlag=self.kernel["FusedRSWait"] == 0)
+    module.add(SCmpEQU64(src0=sgpr(dstQueueSgpr, 2), src1=0, comment="fused-RS: no queue to FusedRSDst?"))
+    module.add(SCBranchSCC1(labelName=directTailLabel.getLabelName(), comment="fused-RS: no queue -> no queue tail"))
+    self._emitFusedA2AQueueTailAtomics(module, "FusedRSDst", myRankSgpr, flagBaseSgpr, tmpSgpr, peerFlag=wait == 0)
+    module.add(SBranch(labelName=notLastLabel.getLabelName(), comment="fused-RS: queue tail submitted"))
+    module.add(directTailLabel)
+    self._emitFusedA2ADirectTail(module, myRankSgpr, flagBaseSgpr, tmpSgpr, peerFlag=wait == 0)
     module.add(notLastLabel)
+    kw.sgprPool.checkIn(dstQueueSgpr)
     kw.sgprPool.checkIn(flagBaseSgpr)
     kw.sgprPool.checkIn(tmpSgpr)
     kw.sgprPool.checkIn(myRankSgpr)

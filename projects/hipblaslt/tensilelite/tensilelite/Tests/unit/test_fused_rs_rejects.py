@@ -55,16 +55,21 @@ def test_gemm_rs_rejects_unknown_fused_rs_wait(_gp_gfx942, request, assembler, c
 
 
 @pytest.mark.parametrize("overrides, msg", [
-    ({"InterleaveAlpha": 2}, "InterleaveAlpha != 2"),
     ({"CompactLoopStore": True}, "CompactLoopStore=False"),
     ({"StoreRemapVectorWidth": -1}, "StoreRemapVectorWidth=0"),
     ({"StoreRemapVectorWidth": 8}, "StoreRemapVectorWidth=0"),
 ])
-@pytest.mark.parametrize("wait", [1])
-def test_gemm_rs_wait_rejects(_gp_gfx942, request, assembler, capsys, overrides, msg, wait):
+@pytest.mark.parametrize("wait", [0, 1])
+def test_gemm_rs_store_path_rejects(_gp_gfx942, request, assembler, capsys, overrides, msg, wait):
     sol, out = _derive_rs(request, assembler, capsys, FusedRSWait=wait, **overrides)
     assert sol.get("Valid") is False
-    assert "FusedA2A=GemmRS with FusedRSWait=%d requires %s" % (wait, msg) in out
+    assert "FusedA2A=GemmRS requires %s" % msg in out
+
+
+def test_gemm_rs_wait_1_rejects_interleave_alpha_2(_gp_gfx942, request, assembler, capsys):
+    sol, out = _derive_rs(request, assembler, capsys, FusedRSWait=1, InterleaveAlpha=2)
+    assert sol.get("Valid") is False
+    assert "FusedA2A=GemmRS with FusedRSWait=1 requires InterleaveAlpha != 2" in out
 
 
 def test_gemm_rs_wait_0_keeps_interleave_alpha_2(_gp_gfx942, request, assembler, capsys):

@@ -4,7 +4,9 @@
 
 Runs the emitted store-pass gate and handshake of every work-group of every rank (fused_rs_launch)
 and checks the SDMA COPY packets, the queue tails and the counter wrap limits; checks the two store
-passes the gate selects between.
+passes the gate selects between.  With a null queue to the other rank of a two-rank card, checks that the
+CU atomics stand in for that queue's packets and that the PUSH work-groups store their tile into the owner's
+receive slot.
 """
 
 import re
@@ -39,7 +41,8 @@ def _kernels(cluster_dim, wait=0):
 def _check_copies(where, world, launch):
     k, w, m, seg_n = world.k, world.w, world.m, world.seg_n
     band_rows = k.mt1 * k.ck
-    assert len(launch.copies) == w * (w - 1) * world.seg_bands, f"{where}: {len(launch.copies)} COPYs"
+    assert len(launch.copies) == (w * (w - 1) - len(world.direct)) * world.seg_bands, (
+        f"{where}: {len(launch.copies)} COPYs")
     rows = defaultdict(list)
     for r, j, f in launch.copies:
         at = f"{where}: COPY rank {r} -> {j} {f}"
@@ -55,7 +58,7 @@ def _check_copies(where, world, launch):
         rows[(j, r)].append(token)
     for j in range(w):
         for r in range(w):
-            want = [] if r == j else list(range(j * seg_n, (j + 1) * seg_n, band_rows))
+            want = [] if r == j or (r, j) in world.direct else list(range(j * seg_n, (j + 1) * seg_n, band_rows))
             assert sorted(rows.get((j, r), [])) == want, f"{where}: rank {r} sends {rows.get((j, r))} to {j}"
 
 
@@ -67,8 +70,8 @@ def _check_queues(where, world, launch, wait):
     for r in range(world.w):
         for j in range(world.w):
             q = launch.queues.get((r, j), [])
-            if j == r:
-                assert q == [], f"{where}: rank {r} uses its own queue"
+            if j == r or (r, j) in world.direct:
+                assert q == [], f"{where}: rank {r} uses its queue to {j}"
                 continue
             at = f"{where}: queue {(r, j)}"
             assert q[-1] == ("ATOMIC", world.outbound(r), 1), f"{at} ends {q[-1]}"
@@ -83,6 +86,19 @@ def _check_queues(where, world, launch, wait):
                 assert atomic == ("ATOMIC", world.flags(j) + 4 * r, 1 << band), f"{at}: band {band} {atomic}"
                 bits.append(band)
             assert sorted(bits) == list(range(world.seg_bands)), f"{at}: bands {bits}"
+
+
+def _check_cu(where, world, launch, wait):
+    """Per null queue (r, j): +1 to rank r's outbound counter and, on the owner's flag slot, +1 (FusedRSWait 0)
+    or each band bit once (FusedRSWait 1)."""
+    got = defaultdict(list)
+    for r, addr, addend in launch.cu:
+        got[(r, addr)].append(addend)
+    want = defaultdict(list)
+    for r, j in world.direct:
+        want[(r, world.outbound(r))].append(1)
+        want[(r, world.flags(j) + 4 * r)] = [1] if wait == 0 else [1 << b for b in range(world.seg_bands)]
+    assert {key: sorted(v) for key, v in got.items()} == dict(want), f"{where}: CU atomics"
 
 
 def _check_counters(where, world, launch):
@@ -104,19 +120,62 @@ def _check_counters(where, world, launch):
         assert world.mem.get(addr, 0) == 0, f"{where}: counter {addr:#x} left at {world.mem[addr]}"
 
 
+@pytest.mark.parametrize("card", [False, True])
 @pytest.mark.parametrize("wait", [0, 1])
 @pytest.mark.parametrize("cluster_dim", _CLUSTERS)
-def test_fused_rs_gfx1250_push(cluster_dim, wait):
+def test_fused_rs_gfx1250_push(cluster_dim, wait, card):
     for base, k in _kernels(cluster_dim, wait):
         for world_size in _WORLDS:
             for r_units, seg_bands in _GRIDS:
-                world = L.World(k, world_size, r_units, seg_bands, drain=3)
+                world = L.World(k, world_size, r_units, seg_bands, drain=3, direct=L.same_card(world_size, card))
                 for n in range(2):
-                    where = f"Kernel {base!r} W={world_size} grid {(r_units, seg_bands)} launch {n}"
+                    where = f"Kernel {base!r} W={world_size} grid {(r_units, seg_bands)} card {card} launch {n}"
                     launch = world.launch()
                     _check_copies(where, world, launch)
                     _check_queues(where, world, launch, wait)
+                    _check_cu(where, world, launch, wait)
                     _check_counters(where, world, launch)
+
+
+def _words(base, m0, n0, k, pitch):
+    """Addresses of the 4-byte words of the mt0 x mt1 tile at (m0, n0) of a column-major BF16 matrix."""
+    return {base + (n * pitch + m) * 2 for n in range(n0, n0 + k.mt1) for m in range(m0, m0 + k.mt0, 2)}
+
+
+@pytest.mark.parametrize("wait", [0, 1])
+@pytest.mark.parametrize("cluster_dim", [None, (2, 2), (2, 4)])
+def test_fused_rs_gfx1250_direct_stores(cluster_dim, wait):
+    acc = lambda wave, r, lane: float((r * 7 + lane * 13 + wave * 29) % 61 - 30)
+    for base, k in _kernels(cluster_dim, wait):
+        for tree in k.trees:
+            for world_size in (2, 4):
+                world = L.World(k, world_size, 1, 2, drain=3, direct=L.same_card(world_size, True))
+                for rank in range(world_size):
+                    push = [reg for _u, _w0, _w1, reg in world.work_groups(rank) if reg["s[sgprFusedRSDst]"] != L.M32]
+                    seen = set()
+                    for reg in (push[0], push[-1], *push):
+                        owner = reg["s[sgprFusedRSDst]"]
+                        if owner in seen and reg is not push[-1]:
+                            continue
+                        seen.add(owner)
+                        m0, n0 = reg["s[sgprWorkGroup0]"] * k.mt0, reg["s[sgprWorkGroup1]"] * k.mt1
+                        where = f"Kernel {base!r} {tree} W={world_size} rank {rank} tile {(m0, n0)} -> {owner}"
+                        tile = world.tile(rank, reg, k.trees[tree], acc, 1.0, None, push=True)
+                        assert tile.run(10 ** 6) and set(tile.passes.values()) == {"PUSH"}, where
+                        assert not tile.oob, f"{where}: stores outside a buffer {tile.oob[:3]}"
+                        assert owner * world.seg_n <= n0 < (owner + 1) * world.seg_n, where
+                        own = _words(world.d(rank), m0, n0, k, world.m)
+                        slot_n0 = rank * world.seg_n + n0 - owner * world.seg_n
+                        slot = _words(world.recv(owner), m0, slot_n0, k, world.m)
+                        stored = {addr for _wave, addr in tile.stores}
+                        direct = (rank, owner) in world.direct
+                        assert stored == own | (slot if direct else set()), (
+                            f"{where}: {len(stored - own - slot)} stray, {len((own | slot) - stored)} missing words")
+                        assert {tile.scopes[a] for a in own} == {"SCOPE_DEV"}, f"{where}: D store scope"
+                        if direct:
+                            assert {tile.scopes[a] for a in slot} == {"SCOPE_SYS"}, f"{where}: direct store scope"
+                            delta = world.recv(owner) + (slot_n0 - n0) * world.m * 2 - world.d(rank)
+                            assert all(world.mem[a + delta] == world.mem[a] for a in own), f"{where}: direct data"
 
 
 @pytest.mark.parametrize("wait", [0, 1])
@@ -124,6 +183,7 @@ def test_fused_rs_gfx1250_push(cluster_dim, wait):
 def test_fused_rs_gfx1250_store_passes(cluster_dim, wait):
     for base, k in _kernels(cluster_dim, wait):
         assert_assembles(k.src, base)
+        with_direct = 0
         for gate in k.gates:
             push, recv = k.passes(gate)
             comments = lambda lines: {c for _code, c in lines}
@@ -136,6 +196,14 @@ def test_fused_rs_gfx1250_store_passes(cluster_dim, wait):
             assert not [c for c in comments(recv) if "counter1" in c or "counter2" in c or "COPY" in c], (
                 f"Kernel {base!r}: election or COPY in the RECV pass")
             assert "label_sdma" not in codes(recv), f"Kernel {base!r}: SDMA ring code in the RECV pass"
+            direct_stores = [code for code, c in push if c == "store recv"]
+            assert len(direct_stores) in (0, len([c for _code, c in push if c == _D_STORE])), (
+                f"Kernel {base!r}: direct stores")
+            with_direct += bool(direct_stores)
+            assert all("scope:SCOPE_SYS" in code for code in direct_stores), f"Kernel {base!r}: direct store scope"
+            cu = [code for code, _c in push if code.startswith("global_atomic") and "scope:SCOPE_SYS" in code]
+            assert [code.split()[0] for code in cu] == (["global_atomic_add_u32"] if wait else []) + \
+                ["global_atomic_inc_u32"] * (2 - wait), f"Kernel {base!r}: CU atomics {cu}"
             push_stores = [code for code, c in push if c == _D_STORE]
             recv_stores = [code for code, c in recv if c == _D_STORE]
             assert push_stores and len(push_stores) == len(recv_stores), f"Kernel {base!r}: D stores"
@@ -144,6 +212,7 @@ def test_fused_rs_gfx1250_store_passes(cluster_dim, wait):
             _check_push_fence(f"Kernel {base!r} gate line {gate}", push)
             for lines in (push, recv):
                 _check_handshake_inputs(f"Kernel {base!r} gate line {gate}", k, lines)
+        assert with_direct, f"Kernel {base!r}: no store tree with direct stores"
 
 
 def _check_push_fence(where, push):

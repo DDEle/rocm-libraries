@@ -71,7 +71,7 @@ namespace TensileLite
             size_t                                      commFlagsBytes;
             void*                                       commFlags = nullptr;
             std::vector<std::shared_ptr<SdmaQueue>>     sdmaQueues;
-            // Bit j: sdmaPeers[j] is direct (fusedA2ADirectMask); GemmA2A leaves its queue unused.
+            // Bit j: sdmaPeers[j] is direct (fusedA2ADirectMask); GemmA2A and GemmRS leave its queue unused.
             uint32_t directMask = 0;
 
         private:

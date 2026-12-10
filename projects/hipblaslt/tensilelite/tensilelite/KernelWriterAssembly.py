@@ -23001,9 +23001,9 @@ class KernelWriterAssembly(KernelWriter):
 
 
   def _fusedA2ADirectEligible(self, kernel, edge, vectorWidth):
-    """True for the gfx1250 GemmA2A PUSH replays that carry the direct stores: GSU=1, buffer
+    """True for the gfx1250 GemmA2A / GemmRS PUSH replays that carry the direct stores: GSU=1, buffer
     stores, NonEdge or the full-width edge (Then) replay."""
-    if self.states.version[:2] != (12, 5) or kernel["ProblemType"]["FusedA2A"] != "GemmA2A" \
+    if self.states.version[:2] != (12, 5) or not isFusedPush(kernel["ProblemType"]) \
        or kernel["_GlobalAccumulation"] in ("MultipleBuffer", "MultipleBufferSingleKernel"):
       return False
     if edge and vectorWidth != self.notLocalFullTileElements(kernel)[2][0]:
@@ -23287,14 +23287,13 @@ class KernelWriterAssembly(KernelWriter):
             afterLabel = Label(self.labels.getNameInc("fusedRS_hoist_after"), "")
             emitFusedRSGate(actLoopModule, localLabel.getLabelName())
             self.states.fusedRSTallyLabel = Label(self.labels.getNameInc("fusedRS_counter3"), "")
-            direct = False
           else:
             localLabel = Label(self.labels.getNameInc("fusedA2A_hoist_local"),
                                "fused-A2A hoisted: WG>=AM_tiles -> local")
             afterLabel = Label(self.labels.getNameInc("fusedA2A_hoist_after"),
                                "fused-A2A hoisted: after PUSH/local")
-            direct = self._fusedA2ADirectEligible(kernel, edge, vectorWidth)
             emitFusedA2AGate(actLoopModule, self, localLabel.getLabelName())
+          direct = self._fusedA2ADirectEligible(kernel, edge, vectorWidth)
           # self.states outlives this call, so a mid-pass raise would otherwise leak
           # "PUSH"/"LOCAL" into a subsequent kernel.
           try:
@@ -23302,7 +23301,7 @@ class KernelWriterAssembly(KernelWriter):
             self.states.fusedA2ADispatchMode = "PUSH"
             if direct:
               assert ss.firstBatch and ss.lastCoordOffset1 == 0
-              self.states.fusedA2ADirect = FusedA2ADirect(self)
+              self.states.fusedA2ADirect = FusedA2ADirect(self, dstRank=not gemmRS)
               emitFusedA2ADirectPrologue(actLoopModule, self, self.states.fusedA2ADirect)
             actLoopModule.add(_emit_batch_loop())
             actLoopModule.add(SBranch(labelName=afterLabel.getLabelName(), comment="skip local store"))

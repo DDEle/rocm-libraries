@@ -61,11 +61,11 @@ def test_fused_rs_gfx1250_handshake(cluster_dim, wait):
         for world_size in _WORLDS:
             for r_units, seg_bands in _GRIDS:
                 for last in ("recv", "push") if world_size > 1 else ("recv",):
-                    for drain in (3, 2, 1, 0):
-                        world = L.World(k, world_size, r_units, seg_bands, drain)
+                    for drain, card in ((3, False), (2, False), (1, False), (0, False), (3, True), (0, True)):
+                        world = L.World(k, world_size, r_units, seg_bands, drain, L.same_card(world_size, card))
                         for n in range(2):
                             where = (f"Kernel {base!r} W={world_size} grid {(r_units, seg_bands)} last {last} "
-                                     f"FusedDrain={drain} launch {n}")
+                                     f"FusedDrain={drain} card {card} launch {n}")
                             launch = world.launch(last)
                             _check_launch(where, world, launch, n)
                             if last == "push":
@@ -87,7 +87,7 @@ def test_fused_rs_gfx1250_handshake_with_recv_wait(cluster_dim, wait):
     for base, k in _kernels(cluster_dim, wait):
         for gate in (k.gates[0], k.gates[-1]):
             for world_size in _WORLDS[1:]:
-                world = L.World(k, world_size, 2, 2, 3)
+                world = L.World(k, world_size, 2, 2, 3, L.same_card(world_size, gate == k.gates[-1]))
                 units = [(r, i) for r in range(world_size) for i in range(len(world.work_groups(r)))]
                 for n, seed in enumerate((None, "reversed", 1, 2)):
                     order = units if seed is None else units[::-1] if seed == "reversed" else \
@@ -164,7 +164,7 @@ def test_fused_rs_gfx1250_back_to_back_launches(cluster_dim, wait):
                 schedules = {"even": [1] * world_size, "rank 0 ahead": [1] + [5] * (world_size - 1),
                              "last rank ahead": [5] * (world_size - 1) + [1]}
                 for name, periods in schedules.items():
-                    world = L.World(k, world_size, 2, 2, drain)
+                    world = L.World(k, world_size, 2, 2, drain, L.same_card(world_size, drain == 0))
                     where = f"Kernel {base!r} W={world_size} FusedDrain={drain} schedule {name}"
                     launch = world.launch_streams(launches, periods)
                     _check_streams(where, world, launch, launches)

@@ -3133,14 +3133,15 @@ class Solution(collections.abc.Mapping):
       if state["FusedRSWait"] not in (0, 1):
         reject(state, printRejectionReason, "FusedA2A=GemmRS requires FusedRSWait 0 or 1")
         return
-      if state["FusedRSWait"] != 0:
-        for bad, need in ((state["InterleaveAlpha"] == 2, "InterleaveAlpha != 2"),
-                          (state["CompactLoopStore"], "CompactLoopStore=False"),
-                          (state["StoreRemapVectorWidth"] != 0, "StoreRemapVectorWidth=0")):
-          if bad:
-            reject(state, printRejectionReason,
-                   "FusedA2A=GemmRS with FusedRSWait=%d requires %s" % (state["FusedRSWait"], need))
-            return
+      for bad, need in ((state["CompactLoopStore"], "CompactLoopStore=False"),
+                        (state["StoreRemapVectorWidth"] != 0, "StoreRemapVectorWidth=0")):
+        if bad:
+          reject(state, printRejectionReason, "FusedA2A=GemmRS requires %s" % need)
+          return
+      if state["FusedRSWait"] != 0 and state["InterleaveAlpha"] == 2:
+        reject(state, printRejectionReason,
+               "FusedA2A=GemmRS with FusedRSWait=%d requires InterleaveAlpha != 2" % state["FusedRSWait"])
+        return
 
     if state["A2ASubRounds"] != 1 and fusedA2A != "A2AGemm":
       reject(state, printRejectionReason, "A2ASubRounds > 1 requires FusedA2A=A2AGemm")

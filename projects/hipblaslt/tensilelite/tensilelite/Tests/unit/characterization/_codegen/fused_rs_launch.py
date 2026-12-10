@@ -99,6 +99,11 @@ def emit(cluster_dim=None, wait=0):
                                         cluster_dim=list(cluster_dim) if cluster_dim else None)
 
 
+def same_card(world, card):
+    """With `card`, the (rank, peer) pairs of the two-rank cards {0, 1}, {2, 3}, ...; else none."""
+    return {(r, j) for r in range(world) for j in range(world) if card and r != j and r // 2 == j // 2}
+
+
 def f32(b):
     return struct.unpack("<f", struct.pack("<I", b & M32))[0]
 
@@ -185,8 +190,8 @@ class Kernel:
         recv_label = self.lines[gate + 1][0].split()[1]
         assert self.lines[gate + 1][0].startswith("s_cbranch_scc1") and "fusedRS_hoist_recv" in recv_label
         recv = self.labels[recv_label]
-        branch = self.lines[recv - 1][0].split()
-        assert branch[0] == "s_branch" and "fusedRS_hoist_after" in branch[1], self.lines[recv - 1]
+        branch = next(code.split() for code, _c in self.lines[gate + 2:recv]
+                      if code.startswith("s_branch") and "fusedRS_hoist_after" in code)
         after = self.labels[branch[1]]
         return self.lines[gate + 2:recv], self.lines[recv + 1:after]
 
@@ -233,7 +238,7 @@ class Kernel:
             return (m.group(1), lo, hi - lo + 1)
         if re.fullmatch(r"label_\S+", tok):
             return ("label", tok)
-        return ("imm", int(tok, 0) & M32)
+        return ("imm", int(self.sets.get(tok, tok), 0) & M32)
 
 
 class Hang(Exception):
@@ -267,6 +272,7 @@ class Launch:
     passes: list = field(default_factory=list)          # (rank, wg, "PUSH"|"RECV")
     events: list = field(default_factory=list)          # (wave, "inv")
     log: list = field(default_factory=list)             # ("ready", rank, wg) | ("drain", rank, None)
+    cu: list = field(default_factory=list)              # (rank, addr, addend) per system-scope CU atomic
     inv_pending: int = 0
     inv_done: int = 0
 
@@ -274,8 +280,10 @@ class Launch:
 class World:
     """The memory of W ranks and their SDMA queues."""
 
-    def __init__(self, kernel, world, r_units, seg_bands, drain):
-        self.k, self.w, self.drain = kernel, world, drain
+    def __init__(self, kernel, world, r_units, seg_bands, drain, direct=()):
+        """direct: (rank, peer) pairs whose peer_queueBuf is null."""
+        self.k, self.w, self.drain, self.direct = kernel, world, drain, set(direct)
+        self._now = {}
         self.n0, self.n1 = r_units * kernel.cs, world * seg_bands * kernel.ck
         self.m, self.n = self.n0 * kernel.mt0, self.n1 * kernel.mt1
         self.seg_bands, self.seg_n = seg_bands, self.n // world
@@ -289,7 +297,8 @@ class World:
                 ka = self.kernarg(r, slot) + kernel.fused_base
                 for j in range(world):
                     for name, addr in (("flagPtr", self.flags(j, slot)), ("bufPtr", self.recv(j, slot)),
-                                       ("queueBuf", self.queue(r, j)), ("rptr", self.rptr(r, j)),
+                                       ("queueBuf", 0 if (r, j) in self.direct else self.queue(r, j)),
+                                       ("rptr", self.rptr(r, j)),
                                        ("wptr", self.rptr(r, j) + 8), ("doorbell", self.rptr(r, j) + 16)):
                         self.store64(ka + layout["peer_%d_%s" % (j, name)], addr)
                     self.read[(r, j)] = 0
@@ -538,8 +547,8 @@ class World:
         elif op == "s_cmp_lt_i32":
             sx = lambda x: x - (1 << 32) if x >> 31 else x
             st["scc"] = int(sx(rd(a[0])) < sx(rd(a[1])))
-        elif op == "s_cmp_eq_u64":
-            st["scc"] = int(rd64(a[0]) == rd64(a[1]))
+        elif op in ("s_cmp_eq_u64", "s_cmp_lg_u64"):
+            st["scc"] = int((rd64(a[0]) == rd64(a[1])) == (op == "s_cmp_eq_u64"))
         elif op == "s_bitcmp1_b32":
             st["scc"] = rd(a[0]) >> (rd(a[1]) & 31) & 1
         elif op == "s_cselect_b32":
@@ -636,6 +645,14 @@ class World:
                     self.mem[addr + 4 * d] = rd(a[1], i, d)
             elif op == "global_load_b32":
                 wv(a[0], i, self.mem.get(addr, 0))
+            elif op in ("global_atomic_inc_u32", "global_atomic_add_u32") and mods.get("scope") == "SCOPE_SYS":
+                old, data = self.mem.get(addr, 0), rd(a[2], i)
+                addend = data if op == "global_atomic_add_u32" else 1
+                assert op == "global_atomic_add_u32" or data == M32, f"system-scope inc with limit {data:#x}"
+                self.mem[addr] = (old + addend) & M32
+                launch.cu.append((rank, addr, addend))
+                launch.log.append(("atomic", rank, (self._now.get(rank), addr)))
+                wv(a[0], i, old)
             elif op == "global_atomic_inc_u32":
                 old, limit = self.mem.get(addr, 0), rd(a[2], i)
                 self.mem[addr] = 0 if old >= limit else old + 1
@@ -669,6 +686,7 @@ class World:
                 if op.startswith("buffer_store"):
                     self.mem[addr] = rd(a[0], i, d)
                     tile.stores.append((st["wave"], addr))
+                    tile.scopes[addr] = mods.get("scope")
                 else:
                     wv(a[0], i, tile.read32(addr), d)
 
@@ -696,8 +714,9 @@ class World:
 
     def run_wave(self, tile, rank, reg, wave, start):
         """Generator: wave `wave` of one work-group from line `start` until it enters a handshake (returns
-        "RECV") or the store-pass gate selects the PUSH pass (returns "PUSH"); yields "barrier" at every
-        s_barrier_wait and "spin" on every taken backward branch."""
+        "RECV") or the store-pass gate selects the PUSH pass (returns "PUSH"; with tile.push, at the
+        handshake of the PUSH pass); yields "barrier" at every s_barrier_wait and "spin" on every taken
+        backward branch."""
         k = self.k
         s = self._store_sgprs(rank, reg, wave, tile.alpha)
         v = {k.sreg("vgprSerial"): [wave * LANES + i for i in range(LANES)]}
@@ -706,11 +725,11 @@ class World:
             v[valu_c + r] = [f32_bits(tile.acc(wave, r, i)) for i in range(LANES)]
         st = dict(s=s, v=v, scc=None, exec=M32, vcc=0, wave=wave, pending=[], busy={})
         gate_branches = {g + 1 for g in k.gates}
-        pc, steps = start, 0
+        pc, steps, push = start, 0, False
         while True:
             code, comment = k.lines[pc]
             if comment == HANDSHAKE_START:
-                return "RECV"
+                return "PUSH" if push else "RECV"
             if code.startswith("s_barrier_wait"):
                 tile.events.append((wave, "barrier"))
                 yield "barrier"
@@ -723,13 +742,15 @@ class World:
                 tile.events.append((wave, "poll"))
             nxt = self._step(tile, rank, st, pc)
             if pc in gate_branches and nxt == pc + 1:
-                return "PUSH"
+                if not tile.push:
+                    return "PUSH"
+                push = True
             if nxt <= pc:
                 yield "spin"
             pc = nxt
 
-    def tile(self, rank, reg, start, acc, alpha, recv_value):
-        return Tile(self, rank, reg, start, acc, alpha, recv_value)
+    def tile(self, rank, reg, start, acc, alpha, recv_value, push=False):
+        return Tile(self, rank, reg, start, acc, alpha, recv_value, push)
 
     def launch(self, last="recv", gate=None):
         """One launch on every rank; `last` picks the final work-group of each rank: the last RECV
@@ -780,6 +801,7 @@ class World:
                 for j in range(self.w):
                     self._starts[(rank, j)].append((self.load64(self.rptr(rank, j) + 8), n))
                 launch.log.append(("start", rank, n))
+                self._now[rank] = n
                 live = [self.run_wg(launch, rank, t[3], gate, wait, n % 2) for t in self.work_groups(rank)]
                 while live:
                     for g in list(live):
@@ -830,10 +852,12 @@ class World:
 class Tile:
     """Every wave of one work-group of `rank`, from line `start` of the kernel, against `world`'s memory.
     acc(wave, register, lane) is the FP32 accumulator value; the receive buffer of `rank` reads as
-    recv_value(src, m, n) in the {M, N/W, W} layout, its own slot as NaN."""
+    recv_value(src, m, n) in the {M, N/W, W} layout, its own slot as NaN.  With `push`, a PUSH work-group
+    runs its store pass up to the handshake.  scopes: {address: scope modifier} of the buffer stores."""
 
-    def __init__(self, world, rank, reg, start, acc, alpha, recv_value):
+    def __init__(self, world, rank, reg, start, acc, alpha, recv_value, push=False):
         self.world, self.rank, self.acc, self.alpha, self.recv_value = world, rank, acc, alpha, recv_value
+        self.push, self.scopes = push, {}
         self.events, self.stores, self.oob, self.incs = [], [], [], []
         self.recv_reads = []        # (src, m, n) per BF16 read from this rank's receive buffer
         self.unacquired = []        # receive reads with no retired global_inv, or one still outstanding

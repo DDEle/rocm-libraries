@@ -315,10 +315,10 @@ namespace TensileLite
                                                          " was requested."));
                 auto const& peer
                     = dynamic_cast<ContractionInputs const&>(*devices[j]->inputArr[slot]);
-                auto const& queue
-                    = mode == FusedA2A::GemmA2A && ((devices[rank]->directMask >> j) & 1u)
-                          ? nullptr
-                          : devices[rank]->sdmaQueues[j];
+                auto const& queue         = (mode == FusedA2A::GemmA2A || mode == FusedA2A::GemmRS)
+                                            && ((devices[rank]->directMask >> j) & 1u)
+                                                ? nullptr
+                                                : devices[rank]->sdmaQueues[j];
                 const HsaQueueResource* q = queue ? &queue->queueResource() : nullptr;
                 scratch.fusedA2APeers[j]
                     = {(char*)devices[j]->commFlags + channel * FUSED_A2A_FLAG_BLOCK_BYTES,

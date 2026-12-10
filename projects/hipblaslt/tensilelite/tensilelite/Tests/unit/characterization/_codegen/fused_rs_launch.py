@@ -186,7 +186,8 @@ class Kernel:
                                 for m in [re.fullmatch(RECV_WAIT_END + ":", code)] if m)[:-1]]
 
     def passes(self, gate):
-        """(PUSH lines, RECV lines) of the two store passes behind the gate at line `gate`."""
+        """(PUSH lines, RECV lines) of the store passes behind the gate at line `gate`; the PUSH lines hold the
+        all-SDMA pass and, where the tree has one, the pass with the direct stores."""
         recv_label = self.lines[gate + 1][0].split()[1]
         assert self.lines[gate + 1][0].startswith("s_cbranch_scc1") and "fusedRS_hoist_recv" in recv_label
         recv = self.labels[recv_label]
@@ -194,6 +195,10 @@ class Kernel:
                       if code.startswith("s_branch") and "fusedRS_hoist_after" in code)
         after = self.labels[branch[1]]
         return self.lines[gate + 2:recv], self.lines[recv + 1:after]
+
+    def push_copies(self, gate):
+        """Number of PUSH passes behind the gate at line `gate`: 2 where one carries the direct stores."""
+        return sum(c == HANDSHAKE_START for _code, c in self.passes(gate)[0])
 
     def decode(self, i):
         if i not in self._decoded:

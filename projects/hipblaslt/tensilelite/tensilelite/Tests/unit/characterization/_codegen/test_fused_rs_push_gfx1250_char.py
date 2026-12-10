@@ -196,32 +196,47 @@ def test_fused_rs_gfx1250_store_passes(cluster_dim, wait):
             assert not [c for c in comments(recv) if "counter1" in c or "counter2" in c or "COPY" in c], (
                 f"Kernel {base!r}: election or COPY in the RECV pass")
             assert "label_sdma" not in codes(recv), f"Kernel {base!r}: SDMA ring code in the RECV pass"
+            copies = k.push_copies(gate)
             direct_stores = [code for code, c in push if c == "store recv"]
-            assert len(direct_stores) in (0, len([c for _code, c in push if c == _D_STORE])), (
+            assert len(direct_stores) == (copies - 1) * len([c for _code, c in push if c == _D_STORE]) // 2, (
                 f"Kernel {base!r}: direct stores")
-            with_direct += bool(direct_stores)
+            assert not any(code.startswith(("s_cbranch", "label_")) for code, _c in _direct_pass_stores(push)), (
+                f"Kernel {base!r}: branch or label between the stores of the direct pass")
+            with_direct += copies - 1
             assert all("scope:SCOPE_SYS" in code for code in direct_stores), f"Kernel {base!r}: direct store scope"
             cu = [code for code, _c in push if code.startswith("global_atomic") and "scope:SCOPE_SYS" in code]
-            assert [code.split()[0] for code in cu] == (["global_atomic_add_u32"] if wait else []) + \
-                ["global_atomic_inc_u32"] * (2 - wait), f"Kernel {base!r}: CU atomics {cu}"
+            assert [code.split()[0] for code in cu] == ((["global_atomic_add_u32"] if wait else []) +
+                                                        ["global_atomic_inc_u32"] * (2 - wait)) * copies, (
+                f"Kernel {base!r}: CU atomics {cu}")
             push_stores = [code for code, c in push if c == _D_STORE]
             recv_stores = [code for code, c in recv if c == _D_STORE]
-            assert push_stores and len(push_stores) == len(recv_stores), f"Kernel {base!r}: D stores"
+            assert push_stores and len(push_stores) == copies * len(recv_stores), f"Kernel {base!r}: D stores"
             assert all("scope:SCOPE_DEV" in code for code in push_stores), f"Kernel {base!r}: PUSH store scope"
             assert not any("scope:SCOPE_DEV" in code for code in recv_stores), f"Kernel {base!r}: RECV store scope"
-            _check_push_fence(f"Kernel {base!r} gate line {gate}", push)
+            _check_push_fence(f"Kernel {base!r} gate line {gate}", push, copies)
             for lines in (push, recv):
                 _check_handshake_inputs(f"Kernel {base!r} gate line {gate}", k, lines)
         assert with_direct, f"Kernel {base!r}: no store tree with direct stores"
 
 
-def _check_push_fence(where, push):
+def _direct_pass_stores(push):
+    """The lines from the first to the last store of the PUSH pass that carries the direct stores."""
+    at = [i for i, (_code, c) in enumerate(push) if c == "store recv"]
+    if not at:
+        return []
+    first = max(i for i, (_code, c) in enumerate(push[:at[0]]) if c == L.HANDSHAKE_START)
+    return push[next(i for i, (_code, c) in enumerate(push) if i > first and c == _D_STORE):at[-1] + 1]
+
+
+def _check_push_fence(where, push, copies):
     codes = [code for code, _c in push if code]
-    start = next(i for i, (_code, c) in enumerate(push) if c == L.HANDSHAKE_START)
-    elect = next(i for i, (_code, c) in enumerate(push) if i > start and c == _ELECT)
-    fence = [code for code, _c in push[start:elect] if code.startswith(("s_wait_storecnt", "s_barrier"))]
-    assert fence == ["s_wait_storecnt 0", "s_barrier_signal -1", "s_barrier_wait -1"], f"{where}: {fence}"
-    assert codes.count("s_barrier_wait -1") == 1, f"{where}: PUSH pass barriers"
+    starts = [i for i, (_code, c) in enumerate(push) if c == L.HANDSHAKE_START]
+    assert len(starts) == copies, f"{where}: {len(starts)} PUSH handshakes"
+    for start in starts:
+        elect = next(i for i, (_code, c) in enumerate(push) if i > start and c == _ELECT)
+        fence = [code for code, _c in push[start:elect] if code.startswith(("s_wait_storecnt", "s_barrier"))]
+        assert fence == ["s_wait_storecnt 0", "s_barrier_signal -1", "s_barrier_wait -1"], f"{where}: {fence}"
+    assert codes.count("s_barrier_wait -1") == copies, f"{where}: PUSH pass barriers"
 
 
 def _check_handshake_inputs(where, k, lines):

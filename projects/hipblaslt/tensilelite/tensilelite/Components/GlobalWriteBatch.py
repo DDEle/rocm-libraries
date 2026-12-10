@@ -164,8 +164,10 @@ def emitFusedA2AGate(module, kw, localLabelName, amTilesSgpr=None):
 
 class FusedA2ADirect:
   """Registers and per-replay state of the gfx1250 GemmA2A / GemmRS direct stores (one PUSH replay).
-  GemmRS (dstRank=False) keeps the destination rank in FusedRSDst."""
+  GemmRS (dstRank=False) keeps the destination rank in FusedRSDst and runs the replay only for a direct
+  destination, with the direct stores inline (emitFusedRSDirectGate)."""
   def __init__(self, kw, dstRank=True):
+    self.inline = not dstRank
     self.srdRecv = kw.sgprPool.checkOutAligned(4, 4, tag="fusedA2A_dwSrdRecv", preventOverflow=False)
     self.dwStep = kw.sgprPool.checkOut(1, tag="fusedA2A_dwStep", preventOverflow=False)
     self.dwLane = kw.vgprPool.checkOut(1, tag="fusedA2A_dwLane")
@@ -196,7 +198,8 @@ def emitFusedA2ADirectPrologue(module, kw, regs):
   src=my_rank in peer_bufPtr[dst_rank], and DwLane = ((coord1 - w1*MT1 - dst_rank)*n_shard
   + coord0)*bpe. Leaves dst_rank in regs.dstRank and its peer group offset in FusedPeerGroupPtr.
 
-  GemmRS: dst_rank is FusedRSDst, FusedPeerGroupPtr is left alone, DwStep = M*bpe, SrdRecv = the MT1 token rows from
+  GemmRS: no queue test (the replay runs behind emitFusedRSDirectGate), dst_rank is FusedRSDst,
+  FusedPeerGroupPtr is left alone, DwStep = M*bpe, SrdRecv = the MT1 token rows from
   my_rank*segN + w1*MT1 - dst_rank*segN of peer_bufPtr[dst_rank], and
   DwLane = ((coord1 - w1*MT1)*M + coord0)*bpe."""
   from .Signature import fusedA2AKernArgLayout
@@ -213,9 +216,9 @@ def emitFusedA2ADirectPrologue(module, kw, regs):
   dstRank = "FusedRSDst" if rs else regs.dstRank
   pitch = "SizesFree+0" if rs else "FusedNShard"
   tmp = kw.sgprPool.checkOut(3, tag="fusedA2A_dwTmp", preventOverflow=False)
-  module.addComment1("fused-A2A direct stores: DwStep != 0 iff peer_queueBuf[dst_rank] is null")
-  module.add(SMovB32(dst=sgpr(step), src=0, comment="DwStep = 0"))
   if not rs:
+    module.addComment1("fused-A2A direct stores: DwStep != 0 iff peer_queueBuf[dst_rank] is null")
+    module.add(SMovB32(dst=sgpr(step), src=0, comment="DwStep = 0"))
     emitFusedA2ADstRankScan(module, kw, dstRank, "FusedNShard", tmp + 1)
   group = tmp + 2 if rs else "FusedPeerGroupPtr"
   module.add(SMulI32(dst=sgpr(group), src0=sgpr(dstRank), src1=PEER_GROUP_BYTES,
@@ -226,8 +229,9 @@ def emitFusedA2ADirectPrologue(module, kw, regs):
   module.add(kw.argLoader.loadKernArg(tmp, "KernArgAddress",
     sgprOffset=hex(fusedBase + layout["FusedMyRank"]), dword=1))
   module.add(SWaitCnt(kmcnt=0, comment="wait peer_bufPtr, peer_queueBuf, FusedMyRank"))
-  module.add(SCmpLgU64(src0=sgpr(srd + 2, 2), src1=0, comment="dst_rank has a queue?"))
-  module.add(SCBranchSCC1(labelName=endLabel.getLabelName(), comment="queue -> no direct stores"))
+  if not rs:
+    module.add(SCmpLgU64(src0=sgpr(srd + 2, 2), src1=0, comment="dst_rank has a queue?"))
+    module.add(SCBranchSCC1(labelName=endLabel.getLabelName(), comment="queue -> no direct stores"))
   module.add(SLShiftLeftB32(dst=sgpr(tmp + 1), src=sgpr("WorkGroup1"), shiftHex=int(log2(mt1)),
                             comment=f"w1*MT1({mt1})"))
   if not rs:
@@ -265,8 +269,28 @@ def emitFusedA2ADirectPrologue(module, kw, regs):
   module.add(SAddCU32(dst=sgpr(srd + 1), src0=sgpr(srd + 1), src1=sgpr(tmp + 2), comment="SrdRecv base hi"))
   module.add(SAndB32(dst=sgpr(srd + 1), src0=sgpr(srd + 1), src1=hex(0x1ffffff),
                      comment="base[56:32], num_records[6:0] = 0"))
-  module.add(endLabel)
+  if not rs:
+    module.add(endLabel)
   kw.sgprPool.checkIn(tmp)
+
+def emitFusedRSDirectGate(module, kw, directLabelName):
+  """Branch to directLabelName when peer_queueBuf[FusedRSDst] is null."""
+  from .Signature import fusedA2AKernArgLayout
+  from .SdmaRingEmitter import OFF_queueBuf, PEER_GROUP_BYTES
+  layout = fusedA2AKernArgLayout()
+  queue = kw.sgprPool.checkOutAligned(2, 2, tag="fusedRS_gateQueue", preventOverflow=False)
+  group = kw.sgprPool.checkOut(1, tag="fusedRS_gateGroup", preventOverflow=False)
+  module.addComment0("fused-RS dispatch: peer_queueBuf[FusedRSDst] null ? direct stores : SDMA")
+  module.add(SMulI32(dst=sgpr(group), src0=sgpr("FusedRSDst"), src1=PEER_GROUP_BYTES,
+                     comment="FusedRSDst * %d (peer group stride)" % PEER_GROUP_BYTES))
+  module.add(SLoadB64(dst=sgpr(queue, 2), base=sgpr("KernArgAddress", 2), soffset=sgpr(group),
+                      smem=SMEMModifiers(offset=kw.states.fusedA2AKernArgBase + layout["peer_0_flagPtr"] + OFF_queueBuf),
+                      comment="peer_queueBuf[FusedRSDst]"))
+  module.add(SWaitCnt(kmcnt=0, comment="wait peer_queueBuf[FusedRSDst]"))
+  module.add(SCmpEQU64(src0=sgpr(queue, 2), src1=0, comment="no queue to FusedRSDst?"))
+  module.add(SCBranchSCC1(labelName=directLabelName, comment="no queue -> PUSH pass with direct stores"))
+  kw.sgprPool.checkIn(group)
+  kw.sgprPool.checkIn(queue)
 
 def emitFusedRSGate(module, recvLabelName):
   """Emit the FusedA2A=GemmRS store-pass gate: branch to recvLabelName when FusedRSDst < 0."""
@@ -3978,16 +4002,18 @@ class GlobalWriteBatchWriter:
   def _emitFusedA2ADirectBlock(self, module, direct, numStores):
     """Inline tail of a direct-store batch (s_cmp_lg DwStep, 0; s_cbranch_scc1 to the cold block;
     return label) and its cold block, appended to direct.coldBlocks: the batch's D stores in D order
-    into SrdRecv at DwLane + c1*DwStep, offset c0*bpe, ending with s_branch to the return label."""
+    into SrdRecv at DwLane + c1*DwStep, offset c0*bpe, ending with s_branch to the return label.
+    With direct.inline, the stores go into module and there is no branch or label."""
     kw = self.parentWriter
     recs = self._fusedA2ADirectRecs
     assert recs and len(recs) == numStores, \
       "%d D stores recorded for the direct stores, %d issued" % (len(recs), numStores)
     blkLabel = Label("%s_blk_%d" % (direct.labelBase, self.batchIdx), "fused-A2A: direct stores of batch %d" % self.batchIdx)
     retLabel = Label("%s_ret_%d" % (direct.labelBase, self.batchIdx), "")
-    module.add(SCmpLgU32(src0=sgpr(direct.dwStep), src1=0, comment="direct peer?"))
-    module.add(SCBranchSCC1(labelName=blkLabel.getLabelName(), comment="direct stores"))
-    module.add(retLabel)
+    if not direct.inline:
+      module.add(SCmpLgU32(src0=sgpr(direct.dwStep), src1=0, comment="direct peer?"))
+      module.add(SCBranchSCC1(labelName=blkLabel.getLabelName(), comment="direct stores"))
+      module.add(retLabel)
 
     numRowVgprs = max(2, min(4, kw.vgprPool.available()))
     rowVgprs = [kw.vgprPool.checkOut(1, tag="fusedA2A_dwRow") for _ in range(numRowVgprs)]
@@ -4010,8 +4036,9 @@ class GlobalWriteBatchWriter:
       setups.append(setup)
       addrs.append(addr)
 
-    cold = Module("fusedA2A_dwCold")
-    cold.add(blkLabel)
+    cold = module if direct.inline else Module("fusedA2A_dwCold")
+    if not direct.inline:
+      cold.add(blkLabel)
     if setups[0] is not None:
       cold.add(setups[0])
     for k, (addrCalc, sumIdx, elementIdx) in enumerate(recs):
@@ -4019,11 +4046,12 @@ class GlobalWriteBatchWriter:
         cold.add(setups[k + 1])
       cold.add(kw.addStore(self.kernel, self.ss, 'D', addrCalc, sumIdx, self.tmpS01, self.edge, elementIdx,
                            self.batchIdx, comment="store recv", recv=(addrs[k], addrCalc.coordOffset0 * bpe)))
-    cold.add(SBranch(labelName=retLabel.getLabelName(), comment="back to batch %d" % self.batchIdx))
+    if not direct.inline:
+      cold.add(SBranch(labelName=retLabel.getLabelName(), comment="back to batch %d" % self.batchIdx))
+      direct.coldBlocks.append(cold)
     for v in rowVgprs:
       kw.vgprPool.checkIn(v)
     kw.sgprPool.checkIn(rowSgprs)
-    direct.coldBlocks.append(cold)
 
   def _emitFusedA2AHandshake(self, module: Module, dstRankSgpr=None):
     """Emit the once-per-WG cross-card handshake for PUSH work-groups: wait for

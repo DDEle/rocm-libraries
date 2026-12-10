@@ -82,7 +82,7 @@ from .Components.LraTileAssignment import mx2dFreeOffset
 from .Components.GL2Prefetch import GL2PrefetchLoad
 from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.GlobalWriteBatch import GlobalWriteBatchWriter, emitFusedA2AGate, FusedA2ADirect, \
-    emitFusedA2ADirectPrologue, emitFusedRSGate, emitFusedRSRecvWait, fusedRSRecvAdds
+    emitFusedA2ADirectPrologue, emitFusedRSDirectGate, emitFusedRSGate, emitFusedRSRecvWait, fusedRSRecvAdds
 from .Components.Signature import FUSED_A2A_A2AGEMM_DONE_OFFSET, FUSED_A2A_A2AGEMM_FLAG_OFFSET, \
     FUSED_A2A_CURSOR_BYTES, FUSED_A2A_DRAIN_SEND, FUSED_A2A_LINE_BYTES, FUSED_A2A_MAX_RANKS, \
     PEER_GROUP_BYTES, fusedA2AKernArgLayout
@@ -23299,6 +23299,17 @@ class KernelWriterAssembly(KernelWriter):
           try:
             # PUSH pass
             self.states.fusedA2ADispatchMode = "PUSH"
+            if direct and gemmRS:
+              # GemmRS: a second copy of the PUSH pass carries the direct stores, so the first is the
+              # all-SDMA store code.
+              directLabel = Label(self.labels.getNameInc("fusedRS_hoist_direct"), "")
+              emitFusedRSDirectGate(actLoopModule, self, directLabel.getLabelName())
+              actLoopModule.add(_emit_batch_loop())
+              actLoopModule.add(SBranch(labelName=afterLabel.getLabelName(), comment="skip local store"))
+              ss.resetState()
+              ss.firstBatch = True
+              biasLocalBarrierInit = False
+              actLoopModule.add(directLabel)
             if direct:
               assert ss.firstBatch and ss.lastCoordOffset1 == 0
               self.states.fusedA2ADirect = FusedA2ADirect(self, dstRank=not gemmRS)

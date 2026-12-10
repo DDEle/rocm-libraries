@@ -166,14 +166,16 @@ def _block(k, start, end):
 def test_fused_rs_gfx1250_band_code(cluster_dim):
     for base, k in _kernels(cluster_dim, 0):
         sizes = Counter(int(code.split(",")[-1]) for code, c in k.lines if c == _RESERVE)
-        assert sizes == {52: len(k.gates), 64: len(k.gates)}, f"Kernel {base!r}: reservations {sizes}"
+        pushes = sum(k.push_copies(gate) for gate in k.gates)
+        assert sizes == {52: pushes, 64: pushes}, f"Kernel {base!r}: reservations {sizes}"
         assert not [c for _code, c in k.lines if c == _BAND_LANE], f"Kernel {base!r}: band ATOMIC"
     for base, k in _kernels(cluster_dim):
         assert_assembles(k.src, base)
         sizes = Counter(int(code.split(",")[-1]) for code, c in k.lines if c == _RESERVE)
-        assert sizes == {84: len(k.gates), 32: len(k.gates)}, f"Kernel {base!r}: reservations {sizes}"
+        pushes = sum(k.push_copies(gate) for gate in k.gates)
+        assert sizes == {84: pushes, 32: pushes}, f"Kernel {base!r}: reservations {sizes}"
         lanes = [i for i, (_code, c) in enumerate(k.lines) if c == _BAND_LANE]
-        assert len(lanes) == len(k.gates), f"Kernel {base!r}: {len(lanes)} band ATOMICs"
+        assert len(lanes) == pushes, f"Kernel {base!r}: {len(lanes)} band ATOMICs"
         execs = [(j, code) for j, code, _c in _block(k, 0, len(k.lines)) if code.startswith("s_mov_b32 exec_lo")]
         for i in lanes:
             where = f"Kernel {base!r} line {i}"

@@ -165,7 +165,7 @@ def emitFusedA2AGate(module, kw, localLabelName, amTilesSgpr=None):
 class FusedA2ADirect:
   """Registers and per-replay state of the gfx1250 GemmA2A / GemmRS direct stores (one PUSH replay).
   GemmRS (dstRank=False) keeps the destination rank in FusedRSDst and runs the replay only for a direct
-  destination, with the direct stores inline (emitFusedRSDirectGate)."""
+  destination, with the direct stores inline and no D stores (emitFusedRSDirectGate)."""
   def __init__(self, kw, dstRank=True):
     self.inline = not dstRank
     self.srdRecv = kw.sgprPool.checkOutAligned(4, 4, tag="fusedA2A_dwSrdRecv", preventOverflow=False)
@@ -3192,11 +3192,12 @@ class GlobalWriteBatchWriter:
           # _emitOverrideRows reused from the top of this store loop (see _lookaheadRowInc).
           # An EDGE batch under fused A2A takes this path (is16bitSubtile requires not
           # self.edge), so it needs the same sc1 as the subtile path above.
+          direct = self.parentWriter.states.fusedA2ADirect
           tmpStoreCode = self.parentWriter.addStore(self.kernel, self.ss, 'D', addrCalc, sumIdx, self.tmpS01, self.edge, elementIdx, self.batchIdx,
                                                    overrideAfterPrimerRows=_emitOverrideRows, comment="store D",
-                                                   forceSlc=fusedA2APushPass)
+                                                   forceSlc=fusedA2APushPass,
+                                                   addrOnly=direct is not None and direct.inline)
           storeCodeModule.add(tmpStoreCode)
-          direct = self.parentWriter.states.fusedA2ADirect
           if direct is not None:
             assert addrCalc.coordOffset1 == direct.rowSum + addrCalc.rowInc
             assert not self.ss.optSingleColVgpr or \

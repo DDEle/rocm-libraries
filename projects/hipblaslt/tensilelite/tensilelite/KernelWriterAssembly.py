@@ -23300,8 +23300,8 @@ class KernelWriterAssembly(KernelWriter):
             # PUSH pass
             self.states.fusedA2ADispatchMode = "PUSH"
             if direct and gemmRS:
-              # GemmRS: a second copy of the PUSH pass carries the direct stores, so the first is the
-              # all-SDMA store code.
+              # GemmRS: a second copy of the PUSH pass carries the direct stores in place of the D
+              # stores, so the first is the all-SDMA store code.
               directLabel = Label(self.labels.getNameInc("fusedRS_hoist_direct"), "")
               emitFusedRSDirectGate(actLoopModule, self, directLabel.getLabelName())
               actLoopModule.add(_emit_batch_loop())
@@ -23794,7 +23794,7 @@ class KernelWriterAssembly(KernelWriter):
   ##############################################################################
   def addStore(self, kernel, ss, tc: str, addrCalc, sumIdx, tmpS01, edge, elementIdx=None, batchIdx=None,
                wsOffset=0, overrideAfterPrimerRows=0, comment="addStore", forceSlc: bool = False,
-               peerD: bool = False, recv=None):
+               peerD: bool = False, recv=None, addrOnly: bool = False):
     """
     Add stores for the element with addrCalc and sumIdx.
     tmpS01 is a single :temp sGPR
@@ -23808,8 +23808,10 @@ class KernelWriterAssembly(KernelWriter):
     with a system-scope store so that another device sees the data.
     recv (fused-A2A direct stores, tc == 'D' only): (address VGPR, immediate offset) of the
     same data into states.fusedA2ADirect.srdRecv, scope:SCOPE_SYS th:TH_STORE_RT.
+    addrOnly (tc == 'D' only): the SrdD row advance of the D store, without the store.
     """
     assert recv is None or tc == 'D'
+    assert not addrOnly or (tc == 'D' and recv is None and not peerD)
     module = Module("addStore sumIdx %s"%(str(sumIdx)))
     if self.do["GlobalWrite"]:
       # perform vector stores here, so no VI indexing.
@@ -23852,6 +23854,8 @@ class KernelWriterAssembly(KernelWriter):
         if (not peerD and recv is None and ss.optSrdIncForRow and (addrCalc.rowInc or (kernel["CompactLoopStore"] and elementIdx == 0 and batchIdx == 0))):
           module.add(addrCalc.incrementToNextRow(kernel, "D", ss, tmpS01, forceinitrow0=1,
                                                  overrideAfterPrimerRows=overrideAfterPrimerRows))
+        if addrOnly:
+          return module
 
         dataType     = kernel["ProblemType"]["DestDataType"]
         globalOffset = addrCalc.globalOffset if recv is None else recv[1]

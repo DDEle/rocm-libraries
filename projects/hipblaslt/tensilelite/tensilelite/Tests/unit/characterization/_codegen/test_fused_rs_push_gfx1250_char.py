@@ -150,6 +150,7 @@ def test_fused_rs_gfx1250_direct_stores(cluster_dim, wait):
         for tree in k.trees:
             for world_size in (2, 4):
                 world = L.World(k, world_size, 1, 2, drain=3, direct=L.same_card(world_size, True))
+                plain = L.World(k, world_size, 1, 2, drain=3)
                 for rank in range(world_size):
                     push = [reg for _u, _w0, _w1, reg in world.work_groups(rank) if reg["s[sgprFusedRSDst]"] != L.M32]
                     seen = set()
@@ -169,13 +170,16 @@ def test_fused_rs_gfx1250_direct_stores(cluster_dim, wait):
                         slot = _words(world.recv(owner), m0, slot_n0, k, world.m)
                         stored = {addr for _wave, addr in tile.stores}
                         direct = (rank, owner) in world.direct
-                        assert stored == own | (slot if direct else set()), (
+                        assert stored == (slot if direct else own), (
                             f"{where}: {len(stored - own - slot)} stray, {len((own | slot) - stored)} missing words")
-                        assert {tile.scopes[a] for a in own} == {"SCOPE_DEV"}, f"{where}: D store scope"
-                        if direct:
-                            assert {tile.scopes[a] for a in slot} == {"SCOPE_SYS"}, f"{where}: direct store scope"
-                            delta = world.recv(owner) + (slot_n0 - n0) * world.m * 2 - world.d(rank)
-                            assert all(world.mem[a + delta] == world.mem[a] for a in own), f"{where}: direct data"
+                        if not direct:
+                            assert {tile.scopes[a] for a in own} == {"SCOPE_DEV"}, f"{where}: D store scope"
+                            continue
+                        assert {tile.scopes[a] for a in slot} == {"SCOPE_SYS"}, f"{where}: direct store scope"
+                        ref = plain.tile(rank, reg, k.trees[tree], acc, 1.0, None, push=True)
+                        assert ref.run(10 ** 6), where
+                        delta = world.recv(owner) + (slot_n0 - n0) * world.m * 2 - world.d(rank)
+                        assert all(world.mem[a + delta] == plain.mem[a] for a in own), f"{where}: direct data"
 
 
 @pytest.mark.parametrize("wait", [0, 1])
@@ -198,8 +202,8 @@ def test_fused_rs_gfx1250_store_passes(cluster_dim, wait):
             assert "label_sdma" not in codes(recv), f"Kernel {base!r}: SDMA ring code in the RECV pass"
             copies = k.push_copies(gate)
             direct_stores = [code for code, c in push if c == "store recv"]
-            assert len(direct_stores) == (copies - 1) * len([c for _code, c in push if c == _D_STORE]) // 2, (
-                f"Kernel {base!r}: direct stores")
+            recv_stores = [code for code, c in recv if c == _D_STORE]
+            assert len(direct_stores) == (copies - 1) * len(recv_stores), f"Kernel {base!r}: direct stores"
             assert not any(code.startswith(("s_cbranch", "label_")) for code, _c in _direct_pass_stores(push)), (
                 f"Kernel {base!r}: branch or label between the stores of the direct pass")
             with_direct += copies - 1
@@ -209,8 +213,7 @@ def test_fused_rs_gfx1250_store_passes(cluster_dim, wait):
                                                         ["global_atomic_inc_u32"] * (2 - wait)) * copies, (
                 f"Kernel {base!r}: CU atomics {cu}")
             push_stores = [code for code, c in push if c == _D_STORE]
-            recv_stores = [code for code, c in recv if c == _D_STORE]
-            assert push_stores and len(push_stores) == copies * len(recv_stores), f"Kernel {base!r}: D stores"
+            assert push_stores and len(push_stores) == len(recv_stores), f"Kernel {base!r}: D stores"
             assert all("scope:SCOPE_DEV" in code for code in push_stores), f"Kernel {base!r}: PUSH store scope"
             assert not any("scope:SCOPE_DEV" in code for code in recv_stores), f"Kernel {base!r}: RECV store scope"
             _check_push_fence(f"Kernel {base!r} gate line {gate}", push, copies)
@@ -222,10 +225,7 @@ def test_fused_rs_gfx1250_store_passes(cluster_dim, wait):
 def _direct_pass_stores(push):
     """The lines from the first to the last store of the PUSH pass that carries the direct stores."""
     at = [i for i, (_code, c) in enumerate(push) if c == "store recv"]
-    if not at:
-        return []
-    first = max(i for i, (_code, c) in enumerate(push[:at[0]]) if c == L.HANDSHAKE_START)
-    return push[next(i for i, (_code, c) in enumerate(push) if i > first and c == _D_STORE):at[-1] + 1]
+    return push[at[0]:at[-1] + 1] if at else []
 
 
 def _check_push_fence(where, push, copies):

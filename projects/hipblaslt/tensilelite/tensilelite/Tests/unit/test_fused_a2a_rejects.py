@@ -418,3 +418,9 @@ def test_fused_a2a_transport_view_rejects_gfx1250(_gp_gfx942, gfx1250_iim, assem
     sol, out = _derive(gfx1250_iim, assembler, capsys, **{**_GFX1250, "FusedA2ATransport": "View"})
     assert sol.get("Valid") is False
     assert "FusedA2ATransport=View requires a gfx94x/gfx95x ISA" in out
+
+
+def test_fused_a2a_transport_view_rejects_cluster_dim(_gp_gfx942, gfx942_iim, assembler, capsys):
+    sol, out = _derive(gfx942_iim, assembler, capsys, FusedA2ATransport="View", ClusterDim=[1, 2])
+    assert sol.get("Valid") is False
+    assert "FusedA2ATransport=View requires ClusterDim=[1, 1]" in out

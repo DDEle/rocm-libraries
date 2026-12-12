@@ -3151,6 +3151,10 @@ class Solution(collections.abc.Mapping):
       reject(state, printRejectionReason, "FusedA2ATransport=View requires a gfx94x/gfx95x ISA")
       return
 
+    if state["FusedA2ATransport"] == "View" and list(state["ClusterDim"]) != [1, 1]:
+      reject(state, printRejectionReason, "FusedA2ATransport=View requires ClusterDim=[1, 1]")
+      return
+
     if fusedA2A == "A2AGemm":
       _disableRuntimeStaggerU(state)
       if not state["ProblemType"]["DataTypeB"].isBFloat16():

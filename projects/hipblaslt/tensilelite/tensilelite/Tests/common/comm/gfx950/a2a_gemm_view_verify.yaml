@@ -1,6 +1,7 @@
 # Copyright Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
-# a2a_gemm_view.yaml with NumWarmups 1 and EnqueuesPerSync 22, run with --fused-a2a-verify.
+# a2a_gemm_view.yaml with NumWarmups 1, EnqueuesPerSync 22 and no A2AStagingKeep, run with
+# --fused-a2a-verify.
 
 TestParameters:
   marks: [skip, skip-gfx1250, skip-gfx1250-strict] # skip: only the inis are used, with --fused-a2a-verify
@@ -14,7 +15,6 @@ GlobalParameters:
   EnqueuesPerSync: 22
   RotatingBufferSize: 1024
   ValidateAfterEnqueues: True
-  A2AStagingKeep: True
   DataInitTypeAlpha: 1
   DataInitTypeBeta: 2
   Device: 0

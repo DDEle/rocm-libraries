@@ -1847,6 +1847,7 @@ TEST(ViewTransport, VerifyArgsErrorRejectsEachUnsupportedOption)
         {"bounds-check 1", [](VerifyArgs& a) { a.boundsCheckNaN = true; }},
         {"scales", [](VerifyArgs& a) { a.scales = true; }},
         {"swizzle", [](VerifyArgs& a) { a.swizzled = true; }},
+        {"staging keep", [](VerifyArgs& a) { a.stagingKeep = true; }},
         {"beta", [](VerifyArgs& a) { a.betaZero = false; }},
         {"activation", [](VerifyArgs& a) { a.activation = true; }},
         {"bias", [](VerifyArgs& a) { a.bias = true; }},

@@ -70,6 +70,7 @@ namespace TensileLite
             bool boundsCheckNaN        = false;
             bool scales                = false;
             bool swizzled              = false;
+            bool stagingKeep           = false;
             bool gemmA2A               = false;
             bool betaZero              = true;
             bool activation            = false;
@@ -109,6 +110,8 @@ namespace TensileLite
                 return unsupported("scale tensors");
             if(a.swizzled)
                 return unsupported("swizzled inputs");
+            if(a.stagingKeep)
+                return unsupported("--a2a-staging-keep");
             if(!a.gemmA2A)
                 return {};
             if(!a.betaZero)

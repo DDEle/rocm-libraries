@@ -14,6 +14,7 @@
 #include <hip/hip_runtime.h>
 
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -51,12 +52,15 @@ namespace TensileLite
             // for, indexed by rank.
             // sdmaRotate: the `rotate` of sdmaQueueEngine.
             // fusedA2ADirect: directMask = fusedA2ADirectMask.
+            // fusedDirectMode: the --fused-a2a-direct of an AGGemm run; nonzero also sets
+            // directMask and plans the queues with fusedAGQueuePlan.
             DeviceContext(int                     deviceId,
                           bool                    useDefaultStream,
-                          size_t                  commFlagsBytes = 0,
-                          std::vector<int> const& sdmaPeers      = {},
-                          int                     sdmaRotate     = 0,
-                          bool                    fusedA2ADirect = false);
+                          size_t                  commFlagsBytes  = 0,
+                          std::vector<int> const& sdmaPeers       = {},
+                          int                     sdmaRotate      = 0,
+                          bool                    fusedA2ADirect  = false,
+                          int                     fusedDirectMode = 0);
             ~DeviceContext();
 
             DeviceContext(DeviceContext const&)            = delete;
@@ -73,6 +77,8 @@ namespace TensileLite
             std::vector<std::shared_ptr<SdmaQueue>>     sdmaQueues;
             // Bit j: sdmaPeers[j] is direct (fusedA2ADirectMask); GemmA2A leaves its queue unused.
             uint32_t directMask = 0;
+            // --fused-a2a-direct of an AGGemm run.
+            int fusedDirectMode = 0;
 
         private:
             void release();
@@ -122,6 +128,26 @@ namespace TensileLite
 
         // Copies devices[rank]'s inputs into scratch and adds the peers of the launch's slot
         // and channel.
+        // Rank `rank`'s kernarg group of peer `j`: `group` with the queue fields cleared when the
+        // rank has no queue to j (a GemmA2A peer of its card, an AGGemm fusedAGDirectSources peer).
+        FusedA2APeerFields fusedA2APeerGroup(FusedA2A           mode,
+                                             int                directMode,
+                                             uint32_t           directMask,
+                                             size_t             rank,
+                                             size_t             j,
+                                             FusedA2APeerFields group);
+
+
+        // One SENTINEL_FUSED_DIRECT line per rank: its mode, directMask and the peers whose
+        // kernarg queue fields are null. Throws when a direct mode is set and no rank has a
+        // source on its card.
+        std::vector<std::string>
+            fusedAGDirectReport(std::vector<std::shared_ptr<DeviceContext>> const& devices);
+
+        // Per rank d, the sources whose segment of d's gather buffer the kernel does not write.
+        std::vector<uint32_t>
+            agGemmUnwrittenSources(std::vector<std::shared_ptr<DeviceContext>> const& devices);
+
         ProblemInputs const* rankInputs(ContractionInputs&                                 scratch,
                                         ContractionProblem const&                          problem,
                                         std::vector<std::shared_ptr<DeviceContext>> const& devices,
@@ -147,7 +173,8 @@ namespace TensileLite
         // Fewest rotating slots with which a launch's slot can be poisoned.
         size_t gemmRSPoisonMinSlots(FusedA2A mode);
 
-        // Fills every other source's slot of each rank's receive buffer with 0xFF (BF16 NaN). Every call is a
+        // Fills every other source's slot of each rank's receive buffer with 0xFF (BF16 NaN), except the
+        // AGGemm sources read in place (fusedAGDirectSources). Every call is a
         // no-op unless `validating` and the problem is GemmRS or AGGemm with world > 1.
         class GemmRSRecvPoison
         {
@@ -172,6 +199,9 @@ namespace TensileLite
 
             // Fills, on rank d's stream, the slot of launch `launch` when gemmRSSlotReusedBefore.
             void afterLaunch(size_t d, size_t launch);
+
+            // The {offset, bytes} ranges of rank d's receive buffer a fill poisons.
+            std::vector<std::pair<size_t, size_t>> poisonRanges(size_t d) const;
 
             size_t idleFills() const
             {

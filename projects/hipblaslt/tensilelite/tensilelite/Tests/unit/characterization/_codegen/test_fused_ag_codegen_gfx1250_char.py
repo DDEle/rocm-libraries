@@ -70,6 +70,9 @@ def _check_enqueue(base, src, ck):
     loops = [i for i, ln in enumerate(window) if _code(ln).startswith("label_ag_enqueue_queue_loop")]
     back = [i for i, ln in enumerate(window) if "next queue" in ln and _code(ln).startswith("s_cbranch")]
     assert len(loops) == 1 and len(back) == 1 and loops[0] < back[0], f"{where}: one queue loop"
+    skip = _first(window, lambda ln: "no queue: nothing to enqueue" in ln)
+    atomics = [i for i, ln in enumerate(window) if _code(ln).startswith("global_atomic")]
+    assert loops[0] < skip < min(atomics), f"{where}: the queue-less skip is not before the cursor seed"
     missing = [c for c in _PACKET_CONSTANTS if c not in "\n".join(window)]
     assert not missing, f"{where}: missing {missing}"
     masks = [ln for ln in window if "lanes holding a band" in ln and _code(ln).startswith("s_mov_b32 exec_lo")]
@@ -87,10 +90,18 @@ def _check_wait(base, src, cluster_dim):
     assert lines[begin].startswith("s_cmp_eq_u32 s[sgprFusedNShard], s[sgprSizeJ]"), f"{where}: one-rank test"
     assert lines[begin + 1].startswith("s_cbranch_scc1 label_ag_setup_base_end"), f"{where}: one-rank branch"
 
+    queue = _first(lines, lambda ln: "// no queue to the source?" in ln, begin)
+    direct = _first(lines, lambda ln: "// DIRECT_READ clear: wait for the band" in ln, begin)
+    in_place = _first(lines, lambda ln: _code(ln).startswith("s_branch label_ag_setup_base_apply"), direct)
+    remote = _first(lines, lambda ln: ln.startswith("label_ag_setup_base_remote"), in_place)
+    assert begin < queue < direct < in_place < remote < end, f"{where}: queue and DIRECT_READ tests"
+    assert not [ln for ln in lines[direct + 1:in_place] if _code(ln).startswith(_MEMORY)], (
+        f"{where}: the in-place read touches memory")
+
     barrier = _first(lines, lambda ln: _BARRIER_COMMENT in ln, begin)
-    assert begin < barrier < end and lines[barrier - 1].startswith("s_barrier_signal"), f"{where}: barrier"
+    assert remote < barrier < end and lines[barrier - 1].startswith("s_barrier_signal"), f"{where}: barrier"
     inv = _first(lines, lambda ln: ln.startswith("global_inv scope:SCOPE_SYS"), begin)
-    assert begin < inv < barrier, f"{where}: barrier before the invalidate"
+    assert remote < inv < barrier, f"{where}: barrier before the invalidate"
 
     lo = _first(lines, lambda ln: "// B base delta (lo)" in ln, begin)
     hi = _first(lines, lambda ln: "// B base delta (hi)" in ln, begin)

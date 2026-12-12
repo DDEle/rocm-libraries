@@ -270,7 +270,6 @@ class ExactDict(Problem):
         raise RuntimeError ("specified size=%s does not have enough indices for problem (expected %d, got %d)" \
                 % (self.sizes, problemType["TotalIndices"], len(self.sizes)))
 
-    from ..Components.Signature import FUSED_A2A_MAX_RANKS
     if problemType and isFusedA2A(problemType):
       mode = problemType["FusedA2A"]
       if self.world is None:

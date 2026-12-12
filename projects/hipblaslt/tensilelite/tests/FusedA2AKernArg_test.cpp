@@ -94,3 +94,23 @@ TEST(FusedA2AKernArg, AmTilesRejectsMt0ThatIsNotAPowerOfTwo)
     EXPECT_THROW(fusedA2AAmTiles(2048, 0), std::runtime_error);
     EXPECT_THROW(fusedA2AAmTiles(2048, 192), std::runtime_error);
 }
+
+TEST(FusedA2AKernArg, AGGemmQueuesMayBeNullOnlyWithDirectRead)
+{
+    for(size_t world : {1, 2, 4, 8})
+        for(size_t rank = 0; rank < world; rank++)
+            for(size_t empty = 0; empty < world; empty++)
+            {
+                SCOPED_TRACE(world * 100 + rank * 10 + empty);
+                auto peers = makePeers(world);
+                peers[empty][FUSED_A2A_SLOT_QUEUE_BUF] = nullptr;
+                const uint32_t both = FUSED_A2A_DRAIN_RECV | FUSED_A2A_DRAIN_SEND;
+                EXPECT_EQ(fusedA2AAGGemmQueuesValid(both, peers, world, rank), empty == rank);
+                EXPECT_TRUE(fusedA2AAGGemmQueuesValid(
+                    both | FUSED_A2A_DRAIN_DIRECT_READ, peers, world, rank));
+                EXPECT_TRUE(fusedA2AAGGemmQueuesValid(both, makePeers(world), world, rank));
+            }
+    // Groups past the world carry no queue and are not looked at.
+    auto peers = makePeers(2);
+    EXPECT_TRUE(fusedA2AAGGemmQueuesValid(3, peers, 2, 0));
+}

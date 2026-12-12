@@ -62,9 +62,12 @@ BenchmarkProblems:
           - Exact: {sizes: [3072, 1024, 1, 2048], world: 2}
           - Exact: {sizes: [3072, 4096, 1, 2048], world: 2}
           - Exact: {sizes: [512, 16384, 1, 1024], world: 2}
+          - Exact: {sizes: [2304, 16384, 1, 8192], world: 2}
           - Exact: {sizes: [3072, 2048, 1, 2048], world: 4}
           - Exact: {sizes: [3072, 4096, 1, 2048], world: 4}
           - Exact: {sizes: [8192, 16384, 1, 2048], world: 4}
+          - Exact: {sizes: [2304, 16384, 1, 8192], world: 8}
+          - Exact: {sizes: [512, 16384, 1, 512], world: 8}
     - # BenchmarkProblemSizeGroup
       InitialSolutionParameters:
       BenchmarkCommonParameters:
@@ -103,9 +106,12 @@ BenchmarkProblems:
           - Exact: {sizes: [3072, 2048, 1, 2048], world: 2}
           - Exact: {sizes: [3072, 4096, 1, 2048], world: 2}
           - Exact: {sizes: [1024, 32768, 1, 1024], world: 2}
+          - Exact: {sizes: [4096, 16384, 1, 8192], world: 2}
           - Exact: {sizes: [3072, 4096, 1, 2048], world: 4}
           - Exact: {sizes: [4096, 8192, 1, 2048], world: 4}
           - Exact: {sizes: [8192, 16384, 1, 2048], world: 4}
+          - Exact: {sizes: [4096, 16384, 1, 8192], world: 8}
+          - Exact: {sizes: [1024, 16384, 1, 1024], world: 2}
     - # BenchmarkProblemSizeGroup
       InitialSolutionParameters:
       BenchmarkCommonParameters:
@@ -141,8 +147,12 @@ BenchmarkProblems:
         - ProblemSizes:
           - Exact: {sizes: [2304, 2048, 1, 1024], world: 1}
           - Exact: {sizes: [2304, 4096, 1, 1024], world: 2}
+          - Exact: {sizes: [2304, 16384, 1, 8192], world: 2}
           - Exact: {sizes: [2304, 8192, 1, 1024], world: 4}
           - Exact: {sizes: [4608, 16384, 1, 256], world: 4}
+          - Exact: {sizes: [2304, 16384, 1, 8192], world: 8}
+          - Exact: {sizes: [576, 16384, 1, 1024], world: 2}
+          - Exact: {sizes: [576, 16384, 1, 512], world: 8}
     - # BenchmarkProblemSizeGroup
       InitialSolutionParameters:
       BenchmarkCommonParameters:
@@ -177,5 +187,8 @@ BenchmarkProblems:
         - ProblemSizes:
           - Exact: {sizes: [2304, 2048, 1, 1024], world: 1}
           - Exact: {sizes: [2304, 4096, 1, 1024], world: 2}
+          - Exact: {sizes: [2304, 16384, 1, 8192], world: 2}
           - Exact: {sizes: [2304, 8192, 1, 1024], world: 4}
           - Exact: {sizes: [4608, 16384, 1, 256], world: 4}
+          - Exact: {sizes: [2304, 16384, 1, 8192], world: 8}
+          - Exact: {sizes: [1152, 16384, 1, 1024], world: 2}

@@ -60,7 +60,8 @@ namespace
     }
 
     // COPY operand addresses: 1 << 47 | kind << 44 | rank << 40 | slot << 36 | seg << 28,
-    // plus block * kBlockStride + h * kSubStride.
+    // plus block * kBlockStride + h * kSubStride; an A2AGemm a2aBuf operand is
+    // block * W * kBlockStride + seg * S * kSubStride + h * kSubStride with seg 0 in the address.
     constexpr uint64_t kKindB       = 1; // A2AGemm B
     constexpr uint64_t kKindBuf     = 2; // A2AGemm a2aBuf
     constexpr uint64_t kKindD       = 3; // GemmA2A D
@@ -661,11 +662,12 @@ namespace
             a.mt1            = 1;
             a.nTokens        = sc.blocks;
             a.srcPitch       = 1;
-            a.dstPitch       = 1;
+            a.dstPitch       = sc.gemmA2A() ? 1 : W;
             a.slice          = 1;
+            a.dstSlice       = a.dstPitch;
             a.rectX          = 1;
             a.srcBlockStride = kBlockStride;
-            a.dstBlockStride = kBlockStride;
+            a.dstBlockStride = sc.gemmA2A() ? kBlockStride : W * kBlockStride;
             a.subRoundStride = sc.gemmA2A() ? 0 : kSubStride;
             a.coalesce       = sc.coalesce;
             a.tilesPerRank   = sc.tilesPerRank;
@@ -694,7 +696,7 @@ namespace
                 else
                 {
                     qa.srcBase = operand(kKindB, peer, k, r);
-                    qa.dstBase = operand(kKindBuf, r, k, q + 1);
+                    qa.dstBase = operand(kKindBuf, r, k, 0) + peer * a.subRounds * kSubStride;
                     qa.flag    = block[r] + FUSED_A2A_VIEW_FLAG_OFFSET / 4 + q;
                 }
             }
@@ -1036,10 +1038,11 @@ namespace
                 else
                 {
                     bTag[r * sc.slots + k] = e;
-                    for(uint32_t seg = 1; seg < W; seg++)
+                    for(uint32_t seg = 0; seg < W; seg++)
                         for(uint32_t b = 0; b < sc.blocks; b++)
                             for(uint32_t h = 0; h < sc.subRounds; h++)
-                                bufTag[bufIndex(r, k, seg, b, h)] = kPoison;
+                                if(seg != r)
+                                    bufTag[bufIndex(r, k, seg, b, h)] = kPoison;
                 }
                 done(r);
                 return;
@@ -1068,10 +1071,10 @@ namespace
                 if(viewA2AGemmChainUnits(args(r, e)) != 0)
                 {
                     const int64_t want = sc.produceB ? (int64_t)e : -1;
-                    for(uint32_t seg = 1; seg < W; seg++)
+                    for(uint32_t seg = 0; seg < W; seg++)
                         for(uint32_t b = 0; b < sc.blocks; b++)
                             for(uint32_t h = 0; h < sc.subRounds; h++)
-                                if(bufTag[bufIndex(r, k, seg, b, h)] != want)
+                                if(seg != r && bufTag[bufIndex(r, k, seg, b, h)] != want)
                                 {
                                     out.mismatches++;
                                     if(out.first.empty())
@@ -1178,7 +1181,8 @@ namespace
         {
             const uint32_t launch = launchAt(r, q, at);
             const Operand  src    = decode(addressAt(r, q, at));
-            const Operand  dst    = decode((uint64_t)word(r, q, at + 7) << 32 | word(r, q, at + 6));
+            const uint64_t dstAddr = (uint64_t)word(r, q, at + 7) << 32 | word(r, q, at + 6);
+            Operand        dst     = decode(dstAddr);
             if(src.kind == kKindScratch)
                 return;
             const std::string where = " (rank " + std::to_string(r) + " queue " + std::to_string(q)
@@ -1197,6 +1201,11 @@ namespace
                         violation(out.rb, "R-b: COPY reads B of rank " + std::to_string(src.rank)
                                               + " after its next producer started" + where);
                 }
+                const uint64_t off    = dstAddr & ((1ull << 28) - 1);
+                const uint64_t rowSub = sc.subRounds * kSubStride;
+                dst.block             = off / (W * kBlockStride);
+                dst.seg               = off % (W * kBlockStride) / rowSub;
+                dst.h                 = off % rowSub / kSubStride;
                 bufTag[bufIndex(dst.rank, dst.slot, dst.seg, dst.block, dst.h)] = value;
                 return;
             }

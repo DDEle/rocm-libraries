@@ -47,7 +47,8 @@ namespace
     }
 
     // W=3, rank 1, queue 0 (source 2); ldb 512 bf16 = 64 packet elements, S=2, MT1 128,
-    // 200 tokens: two token blocks, the second 72 rows.
+    // 200 tokens: two token blocks, the second 72 rows. The destination rows are K = 3 * ldb wide
+    // and queue 0 writes the columns of source rank 2.
     ViewArmArgs a2aGemmArgs(uint32_t coalesce)
     {
         ViewArmArgs a{};
@@ -62,16 +63,17 @@ namespace
         a.mt1               = 128;
         a.nTokens           = 200;
         a.srcPitch          = 64;
-        a.dstPitch          = 64;
+        a.dstPitch          = 3 * 64;
         a.slice             = 64 * 128;
+        a.dstSlice          = 3 * 64 * 128;
         a.rectX             = 32;
         a.srcBlockStride    = 128 * 1024;
-        a.dstBlockStride    = 128 * 1024;
+        a.dstBlockStride    = 3 * 128 * 1024;
         a.subRoundStride    = 512;
         a.coalesce          = coalesce;
         a.view              = fakePointer<uint32_t>(kView);
         a.queues[0].srcBase = kSrc;
-        a.queues[0].dstBase = kDst;
+        a.queues[0].dstBase = kDst + 2 * 1024;
         a.queues[0].flag    = fakePointer<uint32_t>(kFlag);
         return a;
     }
@@ -92,6 +94,7 @@ namespace
         a.srcPitch          = 384;
         a.dstPitch          = 32;
         a.slice             = 256 * 32;
+        a.dstSlice          = 256 * 32;
         a.rectX             = 32;
         a.srcBlockStride    = 256 * 3072 * 2;
         a.dstBlockStride    = 256 * 256 * 2;
@@ -123,6 +126,7 @@ namespace
                     uint32_t                     srcPitch,
                     uint32_t                     dstPitch,
                     uint32_t                     slice,
+                    uint32_t                     dstSlice,
                     uint32_t                     rectX,
                     uint32_t                     rectY)
     {
@@ -137,7 +141,7 @@ namespace
                                           hi(dst),
                                           0u,
                                           (dstPitch - 1) << 13,
-                                          slice - 1,
+                                          dstSlice - 1,
                                           ((rectY - 1) << 16) | (rectX - 1),
                                           0u};
         EXPECT_EQ(std::vector<uint32_t>(r.begin() + at, r.begin() + at + VIEW_COPY_DWORDS),
@@ -200,7 +204,7 @@ namespace
 
     uint64_t a2aGemmDst(uint32_t b, uint32_t h)
     {
-        return kDst + b * 128 * 1024 + h * 512;
+        return kDst + 2 * 1024 + b * 3 * 128 * 1024 + h * 512;
     }
 
     constexpr uint64_t kBlockStride = 1ull << 20;
@@ -228,11 +232,12 @@ namespace
         a.mt1            = 1;
         a.nTokens        = blocks;
         a.srcPitch       = 1;
-        a.dstPitch       = 1;
+        a.dstPitch       = world;
         a.slice          = 1;
+        a.dstSlice       = world;
         a.rectX          = 1;
         a.srcBlockStride = kBlockStride;
-        a.dstBlockStride = kBlockStride;
+        a.dstBlockStride = world * kBlockStride;
         a.subRoundStride = kSubStride;
         a.coalesce       = coalesce;
         a.view           = fakePointer<uint32_t>(kView);
@@ -291,7 +296,7 @@ TEST(ViewTransport, A2AGemmOneAtomicPerUnit)
     for(uint32_t b = 0; b < 2; b++)
         for(uint32_t h = 0; h < 2; h++)
         {
-            expectCopy(r, at, a2aGemmSrc(b, h), a2aGemmDst(b, h), 64, 64, 8192, 32, b ? 72 : 128);
+            expectCopy(r, at, a2aGemmSrc(b, h), a2aGemmDst(b, h), 64, 192, 8192, 24576, 32, b ? 72 : 128);
             at += VIEW_COPY_DWORDS;
             expectAtomic(r, at, kFlag, 1);
             at += VIEW_ATOMIC_DWORDS;
@@ -307,7 +312,7 @@ TEST(ViewTransport, A2AGemmCoalescedFlushesEachSubRound)
     for(uint32_t b = 0; b < 2; b++)
         for(uint32_t h = 0; h < 2; h++)
         {
-            expectCopy(r, at, a2aGemmSrc(b, h), a2aGemmDst(b, h), 64, 64, 8192, 32, b ? 72 : 128);
+            expectCopy(r, at, a2aGemmSrc(b, h), a2aGemmDst(b, h), 64, 192, 8192, 24576, 32, b ? 72 : 128);
             at += VIEW_COPY_DWORDS;
             expectAtomic(r, at, kFlag, 1);
             at += VIEW_ATOMIC_DWORDS;
@@ -329,7 +334,7 @@ TEST(ViewTransport, A2AGemmStaggersQueuesAndPadsShortRounds)
         size_t at = 0;
         for(auto [b, addend] : steps)
         {
-            expectCopy(r, at, a2aGemmSrc(b, 0), a2aGemmDst(b, 0), 64, 64, 8192, 32, 128);
+            expectCopy(r, at, a2aGemmSrc(b, 0), a2aGemmDst(b, 0), 64, 192, 8192, 24576, 32, 128);
             at += VIEW_COPY_DWORDS;
             expectAtomic(r, at, kFlag, addend);
             at += VIEW_ATOMIC_DWORDS;
@@ -354,18 +359,65 @@ TEST(ViewTransport, A2AGemmFoldsTrailingEmptyRoundsIntoTheLastAtomic)
     a.nTokens     = 128;
     auto const r  = build(a, 0, 0);
     ASSERT_EQ(r.size(), 2 * (VIEW_COPY_DWORDS + VIEW_ATOMIC_DWORDS));
-    expectCopy(r, 0, a2aGemmSrc(0, 0), a2aGemmDst(0, 0), 64, 64, 8192, 32, 128);
+    expectCopy(r, 0, a2aGemmSrc(0, 0), a2aGemmDst(0, 0), 64, 192, 8192, 24576, 32, 128);
     expectAtomic(r, VIEW_COPY_DWORDS, kFlag, 1);
     expectCopy(r,
                VIEW_COPY_DWORDS + VIEW_ATOMIC_DWORDS,
                a2aGemmSrc(0, 1),
                a2aGemmDst(0, 1),
                64,
-               64,
+               192,
                8192,
+               24576,
                32,
                128);
     expectAtomic(r, 2 * VIEW_COPY_DWORDS + VIEW_ATOMIC_DWORDS, kFlag, 7 * 2 - 1);
+}
+
+// W=3, rank 1: queue 0 pulls source rank 2 and queue 1 source rank 0, each into its own column
+// band [s * rowBytes, (s + 1) * rowBytes) of the K-wide destination rows.
+TEST(ViewTransport, A2AGemmQueuesWriteTheColumnBandOfTheirSourceRank)
+{
+    ViewArmArgs a       = a2aGemmArgs(1);
+    a.queues[1]         = a.queues[0];
+    a.queues[1].srcBase = kSrc + 0x10000000;
+    a.queues[1].dstBase = kDst;
+    a.queues[1].flag    = fakePointer<uint32_t>(kFlag + 4);
+    for(uint32_t q = 0; q < 2; q++)
+    {
+        SCOPED_TRACE(testing::Message() << "queue " << q);
+        const uint64_t srcBase = a.queues[q].srcBase;
+        const uint64_t dstBase = a.queues[q].dstBase;
+        auto const     r       = build(a, q, 0);
+        uint32_t       copies  = 0;
+        for(size_t at = 0; at < r.size();)
+        {
+            if(r[at] != VIEW_COPY_HEADER)
+            {
+                at += VIEW_ATOMIC_DWORDS;
+                continue;
+            }
+            const uint64_t off = ((uint64_t)r[at + 2] << 32 | r[at + 1]) - srcBase;
+            const uint32_t b = off / (128 * 1024), h = off % (128 * 1024) / 512;
+            expectCopy(r,
+                       at,
+                       srcBase + off,
+                       dstBase + b * 3 * 128 * 1024 + h * 512,
+                       64,
+                       192,
+                       8192,
+                       24576,
+                       32,
+                       b ? 72 : 128);
+            at += VIEW_COPY_DWORDS;
+            copies++;
+        }
+        EXPECT_EQ(copies, 4u);
+    }
+    EXPECT_EQ(a.queues[0].dstBase - a.queues[1].dstBase, 2u * 1024);
+    EXPECT_EQ(a.dstPitch * 16, 3u * 1024);
+    EXPECT_EQ(a.dstSlice, a.dstPitch * a.mt1);
+    EXPECT_EQ(a.dstBlockStride, 3u * a.srcBlockStride);
 }
 
 // W=8, B=16, F=16, S=1, coalesce >= Qb: 6 groups {0,1,2} .. {9,10,11} {12,13} {14,15} (GK=Qb=3).
@@ -941,6 +993,7 @@ TEST(ViewTransport, GemmA2APollThresholdsFollowTheEpoch)
                        384,
                        32,
                        8192,
+                       8192,
                        32,
                        j ? 255 : 256);
             at += VIEW_COPY_DWORDS;
@@ -965,7 +1018,7 @@ TEST(ViewTransport, PacketsDoNotStraddleTheRingEnd)
     EXPECT_EQ((w.pos - start) * sizeof(uint32_t), (4 + VIEW_COPY_DWORDS + VIEW_ATOMIC_DWORDS) * 4);
     for(size_t k = 60; k < 64; k++)
         EXPECT_EQ(ring[k], 0u) << "pad dword " << k;
-    expectCopy(ring, 0, a2aGemmSrc(0, 0), a2aGemmDst(0, 0), 64, 64, 8192, 32, 128);
+    expectCopy(ring, 0, a2aGemmSrc(0, 0), a2aGemmDst(0, 0), 64, 192, 8192, 24576, 32, 128);
     expectAtomic(ring, VIEW_COPY_DWORDS, kFlag, 1);
     EXPECT_EQ(ring[VIEW_COPY_DWORDS + VIEW_ATOMIC_DWORDS], 0xDEADBEEFu);
 }
@@ -983,7 +1036,7 @@ TEST(ViewTransport, ArmQueuePublishesWptrAndDoorbell)
     ASSERT_TRUE(viewArmQueue(a, 0, 0));
     EXPECT_EQ(wptr, 400 + 4 * (VIEW_COPY_DWORDS + VIEW_ATOMIC_DWORDS) * 4);
     EXPECT_EQ(doorbell, wptr);
-    expectCopy(ring, 100, a2aGemmSrc(0, 0), a2aGemmDst(0, 0), 64, 64, 8192, 32, 128);
+    expectCopy(ring, 100, a2aGemmSrc(0, 0), a2aGemmDst(0, 0), 64, 192, 8192, 24576, 32, 128);
 }
 
 TEST(ViewTransport, ArmQueueSkipsWhenTheRingIsFull)
@@ -1025,7 +1078,7 @@ TEST(ViewTransport, ArmQueueFitsOnlyWhileTheEndStaysBelowRptrPlusTheRing)
         {
             EXPECT_EQ(queue.wptr, 512 + chainBytes);
             EXPECT_EQ(queue.doorbell, queue.wptr);
-            expectCopy(queue.ring, 0, a2aGemmSrc(0, 0), a2aGemmDst(0, 0), 64, 64, 8192, 32, 128);
+            expectCopy(queue.ring, 0, a2aGemmSrc(0, 0), a2aGemmDst(0, 0), 64, 192, 8192, 24576, 32, 128);
         }
     }
 }
@@ -1043,7 +1096,7 @@ TEST(ViewTransport, PacketEndingAtTheRingEndIsNotPadded)
     ViewRingWriter        w{ring.data(), ring.size(), start};
     viewBuildChain(a, 0, 0, w);
     EXPECT_EQ(w.pos - start, VIEW_COPY_DWORDS + VIEW_ATOMIC_DWORDS);
-    expectCopy(ring, start, a2aGemmSrc(0, 0), a2aGemmDst(0, 0), 64, 64, 8192, 32, 128);
+    expectCopy(ring, start, a2aGemmSrc(0, 0), a2aGemmDst(0, 0), 64, 192, 8192, 24576, 32, 128);
     expectAtomic(ring, 0, kFlag, 1);
 }
 
@@ -1353,8 +1406,8 @@ TEST(ViewTransport, DebugBitsZeroKeepTheBuilderBytes)
     ViewArmArgs const a = dumpedA2AGemmArgs();
     ViewArmArgs const g = dumpedGemmA2AArgs();
     const std::vector<std::pair<std::vector<uint32_t>, std::pair<size_t, uint64_t>>> cases
-        = {{build(a, 0, 0), {210, 0xabac02f7ed9f5213ull}},
-           {build(a, 1, 7), {210, 0x9897dc5c36713cfbull}},
+        = {{build(a, 0, 0), {210, 0x84c0e14a63cd9ce3ull}},
+           {build(a, 1, 7), {210, 0x294ef1b14de7888bull}},
            {build(g, 0, 5), {54, 0xaacf81df8281ce5aull}},
            {build(g, 1, 5), {54, 0xa0b81a3093e9635eull}}};
     for(auto const& [ring, want] : cases)
@@ -1711,12 +1764,12 @@ namespace
     }
 }
 
-TEST(ViewTransport, VerifyLayoutPlacesThePeerSegments)
+TEST(ViewTransport, VerifyLayoutPoisonsTheWholeA2ABuf)
 {
     for(uint32_t w = 2; w <= FUSED_A2A_MAX_RANKS; w++)
     {
         const VerifyLayout l = verifyLayoutOf(simShape(false, w));
-        EXPECT_EQ(l.peerLo, (size_t)kN * kL);
+        EXPECT_EQ(l.peerLo, 0u);
         EXPECT_EQ(l.peerHi, (size_t)kN * kL * w);
         EXPECT_EQ(l.peerHi, l.bufWords);
         EXPECT_EQ(l.aWords, (size_t)kM * w * kL);
@@ -1900,7 +1953,7 @@ TEST(ViewTransport, VerifyOpsTouchExactlyTheirRanges)
             verifyInitialBlock(block);
             const uint32_t e    = 5;
             const uint32_t bits = verifyPatternBits(e);
-            const auto     b0 = b, buf0 = buf;
+            const auto     b0 = b;
             runOps(verifyProduceOps(l, s, g, e, true), block);
             for(size_t i = 0; i < l.aWords; i++)
                 ASSERT_EQ(a[i], gA[i] ^ verifyPatternMask(l.a, bits, i)) << i;
@@ -1911,7 +1964,7 @@ TEST(ViewTransport, VerifyOpsTouchExactlyTheirRanges)
                 for(size_t i = 0; i < l.bWords; i++)
                     ASSERT_EQ(b[i], gB[i] ^ verifyPatternMask(l.b, bits, i)) << i;
                 for(size_t i = 0; i < l.bufWords; i++)
-                    EXPECT_EQ(buf[i], i < l.peerLo ? buf0[i] : VERIFY_POISON_WORD) << i;
+                    EXPECT_EQ(buf[i], VERIFY_POISON_WORD) << i;
             }
             else
             {
@@ -3067,8 +3120,8 @@ TEST(ViewTransport, ReadinessOffKeepsTheStep1Bytes)
     ViewArmArgs g = withTail(dumpedGemmA2AArgs());
     a.debug = g.debug = VIEW_DEBUG_NO_READY | VIEW_DEBUG_NO_EXITWAIT;
     const std::vector<std::pair<std::vector<uint32_t>, std::pair<size_t, uint64_t>>> cases
-        = {{build(a, 0, 0), {210, 0xabac02f7ed9f5213ull}},
-           {build(a, 1, 7), {210, 0x9897dc5c36713cfbull}},
+        = {{build(a, 0, 0), {210, 0x84c0e14a63cd9ce3ull}},
+           {build(a, 1, 7), {210, 0x294ef1b14de7888bull}},
            {build(g, 0, 5), {54, 0xaacf81df8281ce5aull}},
            {build(g, 1, 5), {54, 0xa0b81a3093e9635eull}}};
     for(auto const& [ring, want] : cases)
@@ -3077,7 +3130,7 @@ TEST(ViewTransport, ReadinessOffKeepsTheStep1Bytes)
         EXPECT_EQ(fnv1a(ring), want.second);
     }
     a.debug = g.debug = 0;
-    EXPECT_NE(fnv1a(build(a, 0, 0)), 0xabac02f7ed9f5213ull);
+    EXPECT_NE(fnv1a(build(a, 0, 0)), 0x84c0e14a63cd9ce3ull);
     EXPECT_NE(fnv1a(build(g, 1, 5)), 0xa0b81a3093e9635eull);
     EXPECT_EQ(fnv1a(build(g, 0, 5)), 0xaacf81df8281ce5aull);
 }

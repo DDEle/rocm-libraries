@@ -2048,8 +2048,6 @@ int main(int argc, const char* argv[])
                                             if(verify && verifyState.checks())
                                                 verifyCheck(
                                                     ctx, verifyLayoutOf, dataSlot, verifyLaunch);
-                                            if(!joinSplit)
-                                                publish(d);
                                         }
                                         catch(...)
                                         {

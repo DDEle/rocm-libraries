@@ -207,6 +207,10 @@ namespace TensileLite
             auto const&  gemm     = dynamic_cast<ContractionProblemGemm const&>(problem);
             auto const&  own      = *devices[rank];
             const size_t world    = devices.size();
+            if(own.directMask != 0)
+                throw std::runtime_error("[fused-a2a] FusedA2ATransport=View has no direct peers; "
+                                         "device "
+                                         + std::to_string(own.deviceId) + " has some.");
             const size_t slot     = launch % own.inputArr.size();
             auto         inputsOf = [&](size_t j) -> ContractionInputs const& {
                 return dynamic_cast<ContractionInputs const&>(*devices[j]->inputArr[slot]);
@@ -454,6 +458,8 @@ namespace TensileLite
                 auto drained = [&] {
                     for(auto const& queue : ctx.sdmaQueues)
                     {
+                        if(queue == nullptr)
+                            continue;
                         HsaQueueResource const& r = queue->queueResource();
                         if(viewLoad64(reinterpret_cast<uint64_t*>(r.Queue_read_ptr_aql))
                            != viewLoad64(reinterpret_cast<uint64_t*>(r.Queue_write_ptr_aql)))

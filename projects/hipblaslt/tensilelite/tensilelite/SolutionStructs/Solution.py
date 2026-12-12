@@ -3147,6 +3147,10 @@ class Solution(collections.abc.Mapping):
              "FusedA2ATransport=%s requires FusedA2A != Disabled" % state["FusedA2ATransport"])
       return
 
+    if state["FusedA2ATransport"] == "View" and tuple(state["ISA"])[:2] not in ((9, 4), (9, 5)):
+      reject(state, printRejectionReason, "FusedA2ATransport=View requires a gfx94x/gfx95x ISA")
+      return
+
     if fusedA2A == "A2AGemm":
       _disableRuntimeStaggerU(state)
       if not state["ProblemType"]["DataTypeB"].isBFloat16():

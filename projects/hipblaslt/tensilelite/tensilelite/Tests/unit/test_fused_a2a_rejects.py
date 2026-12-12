@@ -412,3 +412,9 @@ def test_fused_a2a_transport_view_rejected_without_fused_a2a(
                        FusedA2ATransport="View")
     assert sol.get("Valid") is False
     assert "FusedA2ATransport=View requires FusedA2A != Disabled" in out
+
+
+def test_fused_a2a_transport_view_rejects_gfx1250(_gp_gfx942, gfx1250_iim, assembler, capsys):
+    sol, out = _derive(gfx1250_iim, assembler, capsys, **{**_GFX1250, "FusedA2ATransport": "View"})
+    assert sol.get("Valid") is False
+    assert "FusedA2ATransport=View requires a gfx94x/gfx95x ISA" in out

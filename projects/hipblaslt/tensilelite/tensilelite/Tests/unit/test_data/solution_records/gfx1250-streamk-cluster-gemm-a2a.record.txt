@@ -1,5 +1,6 @@
 solutionName=""
 kernelName=""
+sizeMapping.a2aPeerGroups=0
 sizeMapping.a2aSubRounds=1
 sizeMapping.activationFused=true
 sizeMapping.adaptiveGemm=0
@@ -18,6 +19,7 @@ sizeMapping.DirectToVgprB=false
 sizeMapping.enableLDSTrA=false
 sizeMapping.enableLDSTrB=false
 sizeMapping.ExpertSchedulingMode=0
+sizeMapping.fusedA2ATransport=0
 sizeMapping.globalAccumulation=4
 sizeMapping.globalSplitU=0
 sizeMapping.globalSplitUCoalesced=false

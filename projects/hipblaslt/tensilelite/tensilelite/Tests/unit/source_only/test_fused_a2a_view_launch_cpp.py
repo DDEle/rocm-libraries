@@ -78,14 +78,13 @@ def test_one_try_covers_the_whole_device_body_and_aborts_every_later_device():
         "throwAt(ViewThrowSite::Stop,d);",
         "hipEventRecord(stopEvents->card(d)[invocation].back(),ctx.stream)",
         "throwAt(ViewThrowSite::Check,d);",
-        "verifyCheck(ctx,verifyLayoutOf,dataSlot,verifyLaunch);if(!joinSplit)publish(d);"
+        "if(verify&&verifyState.checks())verifyCheck(ctx,verifyLayoutOf,dataSlot,verifyLaunch);"
         "}catch(...){if(viewTransport){static_cast<void>(hipSetDevice(ctx.deviceId));"
         "viewAbort(view,ctx.stream,armed);for(size_te=d+1;e<active.size();e++){"
         "static_cast<void>(hipSetDevice(active[e]->deviceId));"
         "viewAbort(viewArgsOf(e),active[e]->stream,false);}}throw;}}",
     )
     assert launch_all.count("viewAbort(") == 2
-    assert launch_all.count("publish(d)") == 1
 
 
 def test_launches_stop_below_the_launch_limit():

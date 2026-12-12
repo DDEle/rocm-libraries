@@ -55,8 +55,24 @@ _LIBRARY_SECTIONS_ALLOWED = {
         "A2AGemm logic keyed per world and A2A extent, written and loaded by the client",
     ),
     LibrarySectionsAllowed(
+        "common/comm/gfx950/a2a_gemm_view.yaml",
+        "A2AGemm FusedA2ATransport=View logic keyed per world and A2A extent, written and loaded by the client",
+    ),
+    LibrarySectionsAllowed(
+        "common/comm/gfx950/a2a_gemm_view_verify.yaml",
+        "A2AGemm FusedA2ATransport=View verify logic keyed per world and A2A extent, written and loaded by the client",
+    ),
+    LibrarySectionsAllowed(
         "common/comm/gfx950/fused_a2a.yaml",
         "fused GEMM+A2A logic keyed per world and A2A extent, written and loaded by the client",
+    ),
+    LibrarySectionsAllowed(
+        "common/comm/gfx950/fused_a2a_view.yaml",
+        "fused GEMM+A2A FusedA2ATransport=View logic keyed per world and A2A extent, written and loaded by the client",
+    ),
+    LibrarySectionsAllowed(
+        "common/comm/gfx950/fused_a2a_view_verify.yaml",
+        "fused GEMM+A2A FusedA2ATransport=View verify logic keyed per world and A2A extent, written and loaded by the client",
     ),
     LibrarySectionsAllowed(
         "common/gemm/fp8nfp16mix_hfp8ns.yaml",

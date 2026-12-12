@@ -5,7 +5,7 @@
 Emits the a2a_gemm_loop.yaml solutions with FusedA2ATransport=View added to every
 fork, and A2APeerGroups 3 added where the yaml forks A2APeerGroups, and checks that each kernel
 assembles, carries _FAATV_ in its name, stays within the gfx950 SGPR budget, emits no SDMA packet,
-ring, election, tally or done-block code, that the setup loads FusedNumCu and sets
+ring, election, tally or done-block code and, outside its two tail copies, no store, that the setup loads FusedNumCu and sets
 A2AShardIdx = Gb + 1, A2AViewK = S * iB * G * Qb + pos and A2AViewStep = Qb, G = max(W-1, 1),
 B = NumWorkGroups1, F = NumWorkGroups0, b = WorkGroup1, F' = min(F, FusedNumCu),
 iB = b * F' / FusedNumCu, bLo = ceil(iB * FusedNumCu / F'),
@@ -29,7 +29,7 @@ import pytest
 import yaml
 
 from config_harness import assert_assembles, assert_no_sgpr_hazards, emit_kernels_from_config
-from test_a2a_gemm_loop_char import _group_of, _group_sizes, _insts, _run
+from test_a2a_gemm_loop_char import _B_GRO_MOVE, _TAIL, _group_of, _group_sizes, _insts, _run
 from tensilelite.Components.Signature import fusedA2AKernArgLayout
 
 pytestmark = pytest.mark.unit
@@ -233,7 +233,9 @@ def _check_switch(base, switch, subRounds):
     assert not re.search(r"^s_cselect_b32 \S+, s\[sgprA2AViewStep\]", switch, re.M), \
         f"Kernel {base!r}: A2AViewK step depends on the sub-round"
     need = need.group("need")
-    assert "WorkGroup1" not in switch, f"Kernel {base!r}: segment switch reads WorkGroup1"
+    reads = [line for line in switch.splitlines() if "WorkGroup1" in line]
+    assert all(re.fullmatch(r"s_mul_i32 s\d+, s\[sgprWorkGroup1\], \d+ +// WG1 \* MT1", line) for line in reads), \
+        f"Kernel {base!r}: segment switch reads WorkGroup1 other than for B's limit: {reads}"
 
     compares = re.findall(r"^v_readfirstlane_b32 (s\d+), v\[vgprSerial\] +// flag\[i\]\n"
                           rf"^(s_cmp_\w+) \1, {need} +//", switch, re.M)
@@ -242,7 +244,8 @@ def _check_switch(base, switch, subRounds):
     assert re.search(r"^s_sleep 1\b", switch, re.M), f"Kernel {base!r}: the retry does not back off"
 
     touched = [line for line in switch.splitlines()
-               if re.match(r"(v_|ds_|buffer_|global_|s_barrier)", line) and not _SERIAL_LANE0.match(line)]
+               if re.match(r"(v_|ds_|buffer_|global_|s_barrier)", line)
+               and not _SERIAL_LANE0.match(line) and not _B_GRO_MOVE.match(line)]
     assert not touched, f"Kernel {base!r}: segment switch emits {touched}"
     save = re.search(r"^s_mov_b64 exec, 1\b.*\n^v_readfirstlane_b32 (s\d+), v\[vgprSerial\]", switch, re.M)
     assert save and re.search(rf"^label_A2AFlagReady\w*:\n^v_mov_b32 v\[vgprSerial\], {save.group(1)}\b.*\n"
@@ -262,7 +265,8 @@ def test_a2a_gemm_view_gfx950(view_config, group):
         sgprs = _NEXT_FREE_SGPR.findall(src)
         assert len(sgprs) == 1 and int(sgprs[0]) <= _MAX_SGPRS, \
             f"Kernel {base!r}: .amdhsa_next_free_sgpr {sgprs}, limit {_MAX_SGPRS}"
-        found = [f for f in _FORBIDDEN if f in src]
+        assert len(_TAIL.findall(src)) == 2, f"Kernel {base!r}: not two tail copies"
+        found = [f for f in _FORBIDDEN if f in _TAIL.sub("", src)]
         assert not found, f"Kernel {base!r}: View kernel emits {found}"
         assert re.search(r"^\.set sgprA2AViewK, \d+$", src, re.M) and \
             re.search(r"^\.set sgprA2AViewStep, \d+$", src, re.M), f"Kernel {base!r}: A2AViewK/A2AViewStep not defined"
@@ -295,6 +299,41 @@ def test_a2a_gemm_view_gfx950(view_config, group):
             loop = re.search(rf"^label_LoopBeginL:$.*?{loopEnd}", src, re.M | re.S)
             assert loop and "A2A" not in loop.group(0) and "FusedCounterPtr" not in loop.group(0), \
                 f"Kernel {base!r}: A2A code inside the loop body"
+
+
+@pytest.mark.parametrize("group", _GROUPS)
+def test_a2a_gemm_view_gfx950_b_column_follows_queue_order(view_config, group):
+    """The segment with A2AShardIdx = i + 1, whose flag is flag[i], reads B's column block of source
+    rank (rank + 1 + i) % W, the rank the client's queue i copies from."""
+    for base, src, _err in _emit(view_config, group):
+        subRounds = _param(_NAME.search(src).group(1), "AASR")
+        for switch in _switches(src):
+            m = re.search(r"^s_add_u32 s\[sgprA2AFeatIdx\], (s\d+), s\[sgprA2AShardIdx\] +// feature shard = "
+                          r"myRank.*?^s_min_u32 s\[sgprA2AFeatIdx\][^\n]*$", switch, re.M | re.S)
+            assert m, f"Kernel {base!r}: segment switch does not derive the feature shard from myRank and A2AShardIdx"
+            insts = _insts(m.group(0))
+            for W in range(2, 9):
+                for rank in range(W):
+                    for idx in range(1, W):
+                        regs = _run(insts, {m.group(1): rank, "s[sgprA2AShardIdx]": idx, "s[sgprA2AW]": W})
+                        assert regs["s[sgprA2AFeatIdx]"] == (rank + 1 + (idx - 1)) % W, \
+                            f"Kernel {base!r}: W={W} rank={rank} A2AShardIdx={idx} reads source rank " \
+                            f"{regs['s[sgprA2AFeatIdx]']}"
+            shift = re.search(r"^s_mov_b32 s\[sgprSrdB\+0\], s\[sgprA2ATileBaseB\+0\].*?"
+                              r"^s_add_u32 s\[sgprSrdB\+0\][^\n]*// SrdB base \+= shard offset$",
+                              switch, re.M | re.S)
+            assert shift, f"Kernel {base!r}: segment switch does not shift SrdB by the shard"
+            if subRounds == 1:
+                column = r"s\[sgprA2AFeatIdx\]"
+            else:
+                column = re.search(rf"^s_lshl_b32 (s\d+), s\[sgprA2AFeatIdx\], {int(math.log2(subRounds))} +// "
+                                   r"feature shard \* S\n^s_add_u32 \1, \1, s\d+ +// feature sub-shard$",
+                                   switch, re.M)
+                assert column, f"Kernel {base!r}: sub-shard is not feature shard * S + sub-round"
+                column = column.group(1)
+            assert re.search(r"^s_mov_b32 (s\d+), s\[sgprA2AKLocal\] +// elements per B shard\n"
+                             rf"^s_mul_hi_u32 \S+, \1, {column} +//", shift.group(0), re.M), \
+                f"Kernel {base!r}: SrdB is not shifted by the feature shard times k_local"
 
 
 def test_a2a_gemm_view_gfx950_coverage(view_config):

@@ -369,12 +369,11 @@ namespace TensileLite
                 fail("needs an A2AGemm B of [W][N][extent/W] elements.");
             const uint32_t dBytes   = s.d.elementBytes;
             l.d                     = {1, 0, 0, dBytes == 1 || dBytes == 2 ? dBytes : 4u};
-            const uint64_t segBytes = shard * s.tokens * s.b.elementBytes;
-            if(segBytes % sizeof(uint32_t) != 0
-               || segBytes / sizeof(uint32_t) * s.world > l.bufWords)
-                fail("cannot place a2aBuf segments of " + std::to_string(segBytes) + " bytes.");
-            l.peerLo = segBytes / sizeof(uint32_t);
-            l.peerHi = l.peerLo * s.world;
+            const uint64_t bufBytes = s.world * shard * s.tokens * s.b.elementBytes;
+            if(bufBytes % sizeof(uint32_t) != 0 || bufBytes / sizeof(uint32_t) > l.bufWords)
+                fail("cannot place an a2aBuf of " + std::to_string(bufBytes) + " bytes.");
+            l.peerLo = 0;
+            l.peerHi = bufBytes / sizeof(uint32_t);
             return l;
         }
 

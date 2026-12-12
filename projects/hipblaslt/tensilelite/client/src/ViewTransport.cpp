@@ -280,16 +280,18 @@ namespace TensileLite
                 const uint64_t ldb       = (uint64_t)gemm.fusedA2AExtent() / world;
                 const uint64_t rowBytes  = ldb * bpe;
                 const uint64_t segBytes  = a.nTokens * rowBytes;
+                const uint64_t kBytes    = world * rowBytes;
                 a.mode                   = VIEW_MODE_A2A_GEMM;
                 a.numQueues              = a.world - 1;
                 a.subRounds              = (uint32_t)subRounds;
                 a.peerGroups             = (uint32_t)solution.sizeMapping.a2aPeerGroups;
                 a.srcPitch               = (uint32_t)(rowBytes / 16);
-                a.dstPitch               = a.srcPitch;
+                a.dstPitch               = (uint32_t)(kBytes / 16);
                 a.slice                  = a.srcPitch * a.mt1;
+                a.dstSlice               = a.dstPitch * a.mt1;
                 a.rectX                  = (uint32_t)(a.srcPitch / subRounds);
                 a.srcBlockStride         = a.mt1 * rowBytes;
-                a.dstBlockStride         = a.srcBlockStride;
+                a.dstBlockStride         = a.mt1 * kBytes;
                 a.subRoundStride         = rowBytes / subRounds;
                 uint32_t* const flag     = a.view + FUSED_A2A_VIEW_FLAG_OFFSET / sizeof(uint32_t);
                 for(uint32_t i = 0; i < a.numQueues; i++)
@@ -298,7 +300,7 @@ namespace TensileLite
                     setQueue(i,
                              s,
                              viewAddress(inputsOf(s).b) + rank * segBytes,
-                             viewAddress(inputsOf(rank).a2aBuf) + (i + 1) * segBytes,
+                             viewAddress(inputsOf(rank).a2aBuf) + s * rowBytes,
                              flag + i);
                 }
                 if((debug & VIEW_DEBUG_DELAY_CHAIN) != 0 && delayRank >= world)
@@ -327,6 +329,7 @@ namespace TensileLite
                 a.srcPitch            = (uint32_t)(ldd * bpe / 16);
                 a.dstPitch            = (uint32_t)(nShard * bpe / 16);
                 a.slice               = (uint32_t)(a.mt1 * nShard * bpe / 16);
+                a.dstSlice            = a.slice;
                 a.rectX               = a.dstPitch;
                 a.srcBlockStride      = a.mt1 * ldd * bpe;
                 a.dstBlockStride      = a.mt1 * nShard * bpe;

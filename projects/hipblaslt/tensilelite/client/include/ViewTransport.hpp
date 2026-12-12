@@ -157,7 +157,8 @@ namespace TensileLite
             uint32_t      nTokens; // rows
             uint32_t      srcPitch; // 16 B elements
             uint32_t      dstPitch; // 16 B elements
-            uint32_t      slice; // 16 B elements, src and dst
+            uint32_t      slice; // 16 B elements, src
+            uint32_t      dstSlice; // 16 B elements
             uint32_t      rectX; // 16 B elements
             uint64_t      srcBlockStride; // bytes from token block b to b+1
             uint64_t      dstBlockStride; // bytes from token block b to b+1
@@ -280,6 +281,7 @@ namespace TensileLite
                                                     uint32_t        srcPitch,
                                                     uint32_t        dstPitch,
                                                     uint32_t        slice,
+                                                    uint32_t        dstSlice,
                                                     uint32_t        rectX,
                                                     uint32_t        rectY)
         {
@@ -292,7 +294,7 @@ namespace TensileLite
             viewPutAddress(w, dst);
             viewPut(w, 0u);
             viewPut(w, (dstPitch - 1u) << 13);
-            viewPut(w, slice - 1u);
+            viewPut(w, dstSlice - 1u);
             viewPut(w, ((rectY << 16) | rectX) - 0x00010001u);
             viewPut(w, 0u);
         }
@@ -534,12 +536,20 @@ namespace TensileLite
                     return;
                 }
                 first = false;
-                viewPutCopy(w, src, dst, a.srcPitch, a.dstPitch, a.slice, a.rectX, rectY);
+                viewPutCopy(
+                    w, src, dst, a.srcPitch, a.dstPitch, a.slice, a.dstSlice, a.rectX, rectY);
             };
             auto putHeld = [&]() {
                 if(held)
-                    viewPutCopy(
-                        w, heldSrc, heldDst, a.srcPitch, a.dstPitch, a.slice, a.rectX, heldRectY);
+                    viewPutCopy(w,
+                                heldSrc,
+                                heldDst,
+                                a.srcPitch,
+                                a.dstPitch,
+                                a.slice,
+                                a.dstSlice,
+                                a.rectX,
+                                heldRectY);
                 held = false;
             };
             if(a.mode == VIEW_MODE_A2A_GEMM)
@@ -571,7 +581,8 @@ namespace TensileLite
                                             a.delayScratch,
                                             a.delayScratch + a.srcBlockStride,
                                             a.srcPitch,
-                                            a.dstPitch,
+                                            a.srcPitch,
+                                            a.slice,
                                             a.slice,
                                             a.rectX,
                                             viewRectY(a, b));

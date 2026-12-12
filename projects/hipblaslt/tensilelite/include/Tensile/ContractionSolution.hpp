@@ -841,6 +841,10 @@ namespace TensileLite
         virtual std::vector<KernelInvocation>
             solve(Problem const& problem, Inputs const& inputs, Hardware const& hardware) const;
 
+        // The fused-A2A checks solve() starts with; throws on a mode, drain or peer table the
+        // kernel cannot run.
+        void checkFusedA2A(Problem const& problem, Inputs const& inputs) const;
+
         virtual std::vector<KernelInvocation> solveGroupedGemm(std::vector<Problem> const& problems,
                                                                GroupedInputs const&        inputs,
                                                                Hardware const&             hardware,

@@ -264,8 +264,8 @@ def fusedA2ALoadFlagBaseByRank(module, kw, flagBaseSgpr, rankSgpr, groupOffSgpr)
                      comment="rank * %d (peer group stride)" % PEER_GROUP_BYTES))
   fusedA2ALoadFlagBase(module, kw, flagBaseSgpr, groupOffSgpr)
 
-def fusedA2ALoadFlagBase(module, kw, flagBaseSgpr, groupOffSgpr):
-  """Load the flag and recv bases of the peer group at groupOffSgpr into flagBaseSgpr."""
+def fusedA2ALoadFlagBase(module, kw, flagBaseSgpr, groupOffSgpr, wait=True):
+  """Load the flag and recv bases of the peer group at groupOffSgpr into flagBaseSgpr; wait=False leaves the wait to the caller."""
   from .Signature import fusedA2AKernArgLayout
   from .SdmaRingEmitter import OFF_flagPtr
   layout = fusedA2AKernArgLayout()
@@ -276,7 +276,8 @@ def fusedA2ALoadFlagBase(module, kw, flagBaseSgpr, groupOffSgpr):
   module.add(SLoadB128(dst=sgpr(flagBaseSgpr, 4), base=sgpr("KernArgAddress", 2),
                        soffset=sgpr(groupOffSgpr), smem=SMEMModifiers(offset=imm),
                        comment="peer flag + recv base"))
-  module.add(SWaitCnt(kmcnt=0, comment="wait peer flag + recv base load"))
+  if wait:
+    module.add(SWaitCnt(kmcnt=0, comment="wait peer flag + recv base load"))
 
 def fusedRSSlotBytes(module, dst, x, name):
   """dst (SGPR pair) = x * segN * M * 2, the byte offset of receive slot x."""

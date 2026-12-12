@@ -41,6 +41,7 @@ OFF_doorbell = 8 * FUSED_A2A_PEER_FIELDS.index("doorbell")
 assert OFF_doorbell == OFF_wptr + 8, "submitPacket's x4 load needs wptr then doorbell"
 assert OFF_wptr == OFF_rptr + 8, "emitSeedCursorsAndCache's x4 load needs rptr then wptr"
 assert OFF_bufPtr == OFF_flagPtr + 8, "the SDMA loader's x4 needs flagPtr then bufPtr"
+assert OFF_queueBuf == OFF_bufPtr + 8, "the AGGemm source load's x4 needs bufPtr then queueBuf"
 
 # Cursor pair, at the front of this device's counter buffer; the caller passes
 # the block base and its queue's byte offset (client/src/DeviceContext.cpp).

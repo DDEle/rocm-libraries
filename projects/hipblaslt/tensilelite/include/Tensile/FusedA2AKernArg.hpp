@@ -49,6 +49,14 @@ namespace TensileLite
         = fusedA2AAlignLine(FUSED_A2A_OUTBOUND_OFFSET + sizeof(uint32_t));
     constexpr uint32_t FUSED_A2A_DRAIN_RECV = 1u;
     constexpr uint32_t FUSED_A2A_DRAIN_SEND = 2u;
+    // AGGemm: a source without a queue is read in place instead of through the gather buffer.
+    constexpr uint32_t FUSED_A2A_DRAIN_DIRECT_READ = 4u;
+
+    // AGGemm runs with both drain bits, and DIRECT_READ on top.
+    constexpr bool fusedA2AAGGemmDrainValid(uint32_t drain)
+    {
+        return (drain & ~FUSED_A2A_DRAIN_DIRECT_READ) == (FUSED_A2A_DRAIN_RECV | FUSED_A2A_DRAIN_SEND);
+    }
 
     constexpr size_t FUSED_A2A_TAIL_COPY_BYTES = 65536;
 
@@ -84,6 +92,20 @@ namespace TensileLite
     using FusedA2APeerFields = std::array<void*, FUSED_A2A_SLOT_COUNT>;
     // One group per rank, in rank order.
     using FusedA2APeerTable = std::array<FusedA2APeerFields, FUSED_A2A_MAX_RANKS>;
+
+    // AGGemm: every peer but `rank` of the first `world` has a queue unless DIRECT_READ is set.
+    inline bool fusedA2AAGGemmQueuesValid(uint32_t                 drain,
+                                          FusedA2APeerTable const& peers,
+                                          size_t                   world,
+                                          size_t                   rank)
+    {
+        if(drain & FUSED_A2A_DRAIN_DIRECT_READ)
+            return true;
+        for(size_t j = 0; j < world && j < peers.size(); j++)
+            if(j != rank && peers[j][FUSED_A2A_SLOT_QUEUE_BUF] == nullptr)
+                return false;
+        return true;
+    }
 
     // Append the fixed-size fused-A2A kernarg segment to `args`, in the
     // exact emission order of Signature.py fusedA2AKernArgLayout().

@@ -26,6 +26,7 @@
 
 #include "ReferenceValidator.hpp"
 #include "ClientProblemFactory.hpp"
+#include "FusedA2ARewrite.hpp"
 #include "ResultComparison.hpp"
 #include "ResultReporter.hpp"
 #include "TimingInstrumentation.hpp"
@@ -262,7 +263,130 @@ namespace TensileLite
             for(auto const& ref : m_referenceInputs)
                 dynamic_cast<ContractionInputs&>(*ref).b = m_agFullB.data();
             if(m_elementsToValidate != 0)
-                agGemmReferences(problem, m_agShards, m_referenceRecvs);
+                agGemmReferences(
+                    problem, m_agShards, m_referenceRecvs, agGemmUnwrittenSources(*m_devices));
+        }
+
+        namespace
+        {
+            ContractionProblemGemm const& agProbeProblem(ContractionProblem const* problem)
+            {
+                auto const* gemm = dynamic_cast<ContractionProblemGemm const*>(problem);
+                if(gemm == nullptr || gemm->fusedA2A() != FusedA2A::AGGemm)
+                    throw std::runtime_error(
+                        "[fused-a2a] the B rewrite probe applies only to an AGGemm problem.");
+                if(gemm->d().dataType() != rocisa::DataType::BFloat16 || gemm->beta() != 0)
+                    throw std::runtime_error(
+                        "[fused-a2a] the B rewrite probe needs a BF16 D and beta 0.");
+                return *gemm;
+            }
+        }
+
+        void ReferenceValidator::setAGShards(std::vector<std::vector<uint8_t>> shards)
+        {
+            auto const& problem = agProbeProblem(m_problem);
+            if(!m_enabled || m_elementsToValidate == 0 || m_referenceInputs.empty()
+               || shards.size() != m_referenceInputs.size())
+                throw std::runtime_error(
+                    "[fused-a2a] the B rewrite probe needs the reference validation and one shard "
+                    "per rank.");
+
+            if(!m_agSaved.valid)
+            {
+                m_agSaved.valid = true;
+                m_agSaved.d.clear();
+                for(size_t d = 0; d < m_referenceInputs.size(); d++)
+                {
+                    auto const* ref = dynamic_cast<ContractionInputs const*>(m_referenceInputs[d].get());
+                    auto const  bytes = dynamic_cast<ContractionProblemGemm const&>(*deviceProblem(d))
+                                           .d()
+                                           .totalAllocatedBytes();
+                    auto const* begin = static_cast<uint8_t const*>(ref->d);
+                    m_agSaved.d.emplace_back(begin, begin + bytes);
+                }
+                m_agSaved.recvs  = m_referenceRecvs;
+                m_agSaved.fullB  = m_agFullB;
+                m_agSaved.shards = m_agShards;
+            }
+
+            m_agProbeShards = std::move(shards);
+            m_agShards.clear();
+            for(auto const& shard : m_agProbeShards)
+                m_agShards.push_back(shard.data());
+            agGemmRequireDistinctShards(problem, m_agShards);
+            buildAGGemmReferences(problem);
+
+            ScopedTimer timer("cpu_reference_gemm_rewrite_b");
+            for(size_t d = 0; d < m_referenceInputs.size(); d++)
+                SolveCPU(referenceProblem(d), m_referenceInputs[d].get(), m_elementsToValidate);
+        }
+
+        bool ReferenceValidator::validateAGSlot(size_t slot, int shift)
+        {
+            auto const& problem = agProbeProblem(m_problem);
+            if(!m_agSaved.valid || m_agProbeShards.empty())
+                throw std::runtime_error("[fused-a2a] validateAGSlot before setAGShards.");
+
+            std::vector<std::vector<uint8_t>> recvs;
+            agGemmScaledReferences(
+                problem, m_agProbeShards, shift, recvs, agGemmUnwrittenSources(*m_devices));
+
+            std::vector<std::vector<uint8_t>> scaledD;
+            std::vector<void*>                originalD;
+            for(size_t d = 0; d < m_referenceInputs.size(); d++)
+            {
+                auto& ref   = dynamic_cast<ContractionInputs&>(*m_referenceInputs[d]);
+                auto  bytes = dynamic_cast<ContractionProblemGemm const&>(*deviceProblem(d))
+                                  .d()
+                                  .totalAllocatedBytes();
+                auto const* begin = static_cast<uint8_t const*>(ref.d);
+                scaledD.emplace_back(begin, begin + bytes);
+                rewriteScaleBf16(reinterpret_cast<uint16_t*>(scaledD.back().data()), bytes / 2, shift);
+                originalD.push_back(ref.d);
+            }
+
+            struct Restore
+            {
+                ReferenceValidator&                self;
+                std::vector<void*> const&          originalD;
+                std::vector<std::vector<uint8_t>>& recvs;
+                ~Restore()
+                {
+                    for(size_t d = 0; d < originalD.size(); d++)
+                        dynamic_cast<ContractionInputs&>(*self.m_referenceInputs[d]).d
+                            = originalD[d];
+                    self.m_referenceRecvs.swap(recvs);
+                }
+            } restore{*this, originalD, recvs};
+
+            for(size_t d = 0; d < m_referenceInputs.size(); d++)
+                dynamic_cast<ContractionInputs&>(*m_referenceInputs[d]).d = scaledD[d].data();
+            m_referenceRecvs.swap(recvs);
+
+            const bool failedBefore = m_errorInSolution;
+            m_errorInSolution       = false;
+            validateSlots({slot});
+            const bool failed = m_errorInSolution;
+            m_errorInSolution = failedBefore || failed;
+            return failed;
+        }
+
+        void ReferenceValidator::restoreAGShards()
+        {
+            if(!m_agSaved.valid)
+                return;
+            for(size_t d = 0; d < m_referenceInputs.size(); d++)
+            {
+                auto& ref = dynamic_cast<ContractionInputs&>(*m_referenceInputs[d]);
+                std::memcpy(ref.d, m_agSaved.d[d].data(), m_agSaved.d[d].size());
+            }
+            m_referenceRecvs = m_agSaved.recvs;
+            m_agFullB        = m_agSaved.fullB;
+            m_agShards       = m_agSaved.shards;
+            for(auto const& ref : m_referenceInputs)
+                dynamic_cast<ContractionInputs&>(*ref).b = m_agFullB.data();
+            m_agProbeShards.clear();
+            m_agSaved.valid = false;
         }
 
         void ReferenceValidator::preSolution(ContractionSolution* const solution)
@@ -696,15 +820,32 @@ namespace TensileLite
 
         void agGemmReferences(ContractionProblemGemm const&      problem,
                               std::vector<void const*> const&    shards,
-                              std::vector<std::vector<uint8_t>>& recvs)
+                              std::vector<std::vector<uint8_t>>& recvs,
+                              std::vector<uint32_t> const&       unwritten)
         {
             const size_t segBytes = agGemmCheckedSegmentBytes(problem, shards);
             const size_t W        = shards.size();
             recvs.assign(W, std::vector<uint8_t>(W * segBytes));
             for(size_t d = 0; d < W; d++)
                 for(size_t s = 0; s < W; s++)
-                    if(s != d)
+                    if(s != d && !(d < unwritten.size() && ((unwritten[d] >> s) & 1u)))
                         std::memcpy(recvs[d].data() + s * segBytes, shards[s], segBytes);
+        }
+
+        void agGemmScaledReferences(ContractionProblemGemm const&            problem,
+                                    std::vector<std::vector<uint8_t>> const& shards,
+                                    int                                      shift,
+                                    std::vector<std::vector<uint8_t>>&       recvs,
+                                    std::vector<uint32_t> const&             unwritten)
+        {
+            auto scaled = shards;
+            std::vector<void const*> pointers;
+            for(auto& shard : scaled)
+            {
+                rewriteScaleBf16(reinterpret_cast<uint16_t*>(shard.data()), shard.size() / 2, shift);
+                pointers.push_back(shard.data());
+            }
+            agGemmReferences(problem, pointers, recvs, unwritten);
         }
 
         void gemmRSReducedReferences(ContractionProblemGemm const&          problem,

@@ -97,6 +97,7 @@ assert FUSED_A2A_AGGEMM_DONE_OFFSET >= FUSED_A2A_MAX_RANKS * 4
 assert FUSED_A2A_AGGEMM_DONE_OFFSET + FUSED_A2A_MAX_RANKS * 4 <= FUSED_A2A_OUTBOUND_OFFSET
 FUSED_A2A_DRAIN_RECV = 1
 FUSED_A2A_DRAIN_SEND = 2
+FUSED_A2A_DRAIN_DIRECT_READ = 4  # AGGemm: a source without a queue is read in place
 # Bytes of the rank's own block one A2AGemm tail work-group copies.
 FUSED_A2A_TAIL_COPY_BYTES = 65536
 

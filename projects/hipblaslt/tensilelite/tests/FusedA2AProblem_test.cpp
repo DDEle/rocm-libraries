@@ -5,6 +5,8 @@
 
 #include "ClientProblemFactory.hpp"
 #include "DeviceContext.hpp"
+#include "FusedA2ARewrite.hpp"
+#include "FusedA2ATopology.hpp"
 #include "ReferenceValidator.hpp"
 
 #include <Tensile/AMDGPU.hpp>
@@ -171,28 +173,68 @@ TEST(FusedA2AProblem, SolveRejectsAGGemmPointerArrayBatch)
     }
 }
 
-TEST(FusedA2AProblem, SolveRejectsAGGemmWithoutBothDrainBits)
+TEST(FusedA2AProblem, CheckRejectsAGGemmWithoutBothDrainBits)
 {
     auto problem = fusedProblem(3072, 512, 3072, 1, 2048);
     problem.setFusedA2A(FusedA2A::AGGemm);
     ContractionSolution solution;
-    AMDGPU              gpu;
 
     solution.problemType.fusedA2A = FusedA2A::AGGemm;
-    for(uint32_t drain : {0u, FUSED_A2A_DRAIN_RECV, FUSED_A2A_DRAIN_SEND})
+    for(uint32_t drain : {0u,
+                          FUSED_A2A_DRAIN_RECV,
+                          FUSED_A2A_DRAIN_SEND,
+                          FUSED_A2A_DRAIN_DIRECT_READ,
+                          FUSED_A2A_DRAIN_DIRECT_READ | FUSED_A2A_DRAIN_RECV,
+                          FUSED_A2A_DRAIN_DIRECT_READ | FUSED_A2A_DRAIN_SEND})
     {
         ContractionInputs inputs;
         inputs.fusedA2ADrain = drain;
         try
         {
-            solution.solve(problem, inputs, gpu);
-            FAIL() << "solve did not throw for drain " << drain;
+            solution.checkFusedA2A(problem, inputs);
+            FAIL() << "no throw for drain " << drain;
         }
         catch(std::runtime_error const& e)
         {
             EXPECT_NE(std::string(e.what()).find("drain"), std::string::npos) << e.what();
         }
     }
+}
+
+TEST(FusedA2AProblem, CheckRejectsAGGemmSourceWithoutQueueUnlessDirectRead)
+{
+    auto problem = fusedProblem(3072, 512, 3072, 2, 2048);
+    problem.setFusedA2A(FusedA2A::AGGemm);
+    ContractionSolution solution;
+    solution.problemType.fusedA2A = FusedA2A::AGGemm;
+
+    ContractionInputs inputs;
+    for(auto& group : inputs.fusedA2APeers)
+        group.fill(reinterpret_cast<void*>(0x1000));
+    inputs.fusedA2AMyRank = 0;
+    inputs.fusedA2ADrain  = FUSED_A2A_DRAIN_RECV | FUSED_A2A_DRAIN_SEND;
+    inputs.fusedA2APeers[1][FUSED_A2A_SLOT_QUEUE_BUF] = nullptr;
+    try
+    {
+        solution.checkFusedA2A(problem, inputs);
+        FAIL() << "no throw";
+    }
+    catch(std::runtime_error const& e)
+    {
+        EXPECT_NE(std::string(e.what()).find("direct-read"), std::string::npos) << e.what();
+    }
+}
+
+TEST(FusedA2AProblem, SolveStartsWithTheFusedA2AChecks)
+{
+    auto problem = fusedProblem(3072, 512, 3072, 1, 2048);
+    problem.setFusedA2A(FusedA2A::AGGemm);
+    ContractionSolution solution;
+    AMDGPU              gpu;
+    solution.problemType.fusedA2A = FusedA2A::AGGemm;
+    ContractionInputs inputs;
+    inputs.fusedA2ADrain = 0;
+    EXPECT_THROW(solution.solve(problem, inputs, gpu), std::runtime_error);
 }
 
 namespace
@@ -803,6 +845,96 @@ TEST(AGGemmReference, RejectsNonBf16NonPackedAndIdenticalShards)
     EXPECT_THROW(Client::agGemmFullB(good, pointersTo(one), full), std::runtime_error);
 }
 
+namespace
+{
+    std::vector<std::vector<uint16_t>> rewrittenShards(ContractionProblemGemm const& p,
+                                                       size_t                        world,
+                                                       size_t                        round,
+                                                       int                           shift)
+    {
+        std::vector<std::vector<uint16_t>> shards(
+            world, std::vector<uint16_t>(p.b().totalAllocatedElements()));
+        for(size_t r = 0; r < world; r++)
+            Client::rewriteFillShard(
+                11, round, r, shift, shards[r].data(), shards[r].size());
+        return shards;
+    }
+
+    size_t sameLines(std::vector<uint8_t> const& a, std::vector<uint8_t> const& b)
+    {
+        EXPECT_EQ(a.size(), b.size());
+        size_t same = 0;
+        for(size_t i = 0; i + 64 <= std::min(a.size(), b.size()); i += 64)
+            same += std::memcmp(&a[i], &b[i], 64) == 0;
+        return same;
+    }
+}
+
+TEST(AGGemmReference, RewriteRoundsMoveEveryLineOfTheGatheredBAndTheGatherBuffers)
+{
+    for(uint32_t world : {2u, 4u})
+    {
+        SCOPED_TRACE(world);
+        auto const p = agOwnBProblem(world);
+        std::vector<std::vector<uint8_t>> fulls(3), recvs[3];
+        for(size_t round = 1; round <= 2; round++)
+        {
+            auto const shards = rewrittenShards(p, world, round, 0);
+            Client::agGemmFullB(p, pointersTo(shards), fulls[round]);
+            Client::agGemmReferences(p, pointersTo(shards), recvs[round]);
+        }
+        EXPECT_EQ(sameLines(fulls[1], fulls[2]), 0u);
+        for(size_t d = 0; d < world; d++)
+            for(size_t s = 0; s < world; s++)
+            {
+                const size_t seg = fulls[1].size() / world;
+                std::vector<uint8_t> a(recvs[1][d].begin() + s * seg,
+                                       recvs[1][d].begin() + (s + 1) * seg);
+                std::vector<uint8_t> b(recvs[2][d].begin() + s * seg,
+                                       recvs[2][d].begin() + (s + 1) * seg);
+                EXPECT_EQ(sameLines(a, b), s == d ? seg / 64 : 0u) << d << " " << s;
+            }
+    }
+}
+
+TEST(AGGemmReference, ScaledShardsGiveTheGatherBuffersOfTheSlotAndNoOtherSlot)
+{
+    constexpr uint32_t world = 4;
+    auto const         p     = agOwnBProblem(world);
+    std::vector<uint32_t> unwritten = {0x2, 0x1, 0x8, 0x4};
+    auto const            base      = rewrittenShards(p, world, 3, 0);
+    for(size_t slot = 0; slot < 4; slot++)
+    {
+        const int shift  = Client::rewriteSlotShift(slot);
+        std::vector<std::vector<uint8_t>> baseBytes;
+        for(auto const& shard : base)
+        {
+            baseBytes.emplace_back(shard.size() * 2);
+            std::memcpy(baseBytes.back().data(), shard.data(), baseBytes.back().size());
+        }
+        std::vector<std::vector<uint8_t>> fromScaled, fromSlot;
+        Client::agGemmScaledReferences(p, baseBytes, shift, fromScaled, unwritten);
+        Client::agGemmReferences(
+            p, pointersTo(rewrittenShards(p, world, 3, shift)), fromSlot, unwritten);
+        EXPECT_EQ(fromScaled, fromSlot) << slot;
+
+        for(size_t other = 0; other < 4; other++)
+        {
+            if(other == slot)
+                continue;
+            std::vector<std::vector<uint8_t>> wrong;
+            Client::agGemmReferences(
+                p,
+                pointersTo(rewrittenShards(p, world, 3, Client::rewriteSlotShift(other))),
+                wrong,
+                unwritten);
+            for(size_t d = 0; d < world; d++)
+                EXPECT_EQ(sameLines(fromSlot[d], wrong[d]), (2 * fromSlot[d].size() / world) / 64)
+                    << slot << " " << other << " " << d;
+        }
+    }
+}
+
 TEST(AGGemmReference, ReferenceProblemHoldsFullB)
 {
     auto const plain = fusedProblem(64, agN, 64, 1, agN);
@@ -817,6 +949,36 @@ TEST(AGGemmReference, ReferenceProblemHoldsFullB)
         EXPECT_EQ(ref.b().sizes(), plain.b().sizes());
         EXPECT_EQ(ref.b().totalAllocatedElements(), agK * agN);
     }
+}
+
+TEST(AGGemmReference, UnwrittenSegmentsStayZero)
+{
+    constexpr uint32_t world = 4;
+    auto const         p        = agOwnBProblem(world);
+    auto const         shards   = agShardData(p, world);
+    size_t const       segBytes = agK * (agN / world) * sizeof(uint16_t);
+    // Ranks {0, 1} and {2, 3} each share a card.
+    std::vector<uint32_t> unwritten = {0x2, 0x1, 0x8, 0x4};
+
+    std::vector<std::vector<uint8_t>> recvs;
+    Client::agGemmReferences(p, pointersTo(shards), recvs, unwritten);
+    std::vector<uint8_t> zeros(segBytes);
+    for(size_t d = 0; d < world; d++)
+        for(size_t s = 0; s < world; s++)
+        {
+            const bool written = s != d && !((unwritten[d] >> s) & 1u);
+            EXPECT_EQ(std::memcmp(recvs[d].data() + s * segBytes,
+                                  written ? static_cast<void const*>(shards[s].data())
+                                          : static_cast<void const*>(zeros.data()),
+                                  segBytes),
+                      0)
+                << d << " " << s;
+        }
+
+    std::vector<std::vector<uint8_t>> plain, none;
+    Client::agGemmReferences(p, pointersTo(shards), plain);
+    Client::agGemmReferences(p, pointersTo(shards), none, std::vector<uint32_t>(world, 0));
+    EXPECT_EQ(plain, none);
 }
 
 TEST(AGGemmReference, OneRankReferenceIsItsOwnBAndAnEmptyGatherBuffer)
@@ -905,6 +1067,47 @@ TEST(GemmRSCommBuffers, Poison)
     EXPECT_FALSE(Client::GemmRSRecvPoison(*problemOf(FusedA2A::GemmA2A, 2), none, true).enabled());
 }
 
+TEST(AGGemmDirect, KernargGroupsAreUnchangedWithoutADirectMode)
+{
+    FusedA2APeerFields group;
+    for(size_t k = 0; k < group.size(); k++)
+        group[k] = reinterpret_cast<void*>(0x1000 * (k + 1));
+    for(auto mode : {FusedA2A::GemmA2A, FusedA2A::GemmRS, FusedA2A::A2AGemm, FusedA2A::AGGemm})
+        for(uint32_t mask : {0x0u, 0x3u, 0xCu, 0xFFu})
+            for(size_t rank : {0, 1, 3})
+                for(size_t j = 0; j < 4; j++)
+                {
+                    SCOPED_TRACE(concatenate(ToString(mode), " ", mask, " ", rank, " ", j));
+                    auto expected = group;
+                    if(mode == FusedA2A::GemmA2A && ((mask >> j) & 1u))
+                        for(size_t k = FUSED_A2A_SLOT_QUEUE_BUF; k < FUSED_A2A_SLOT_COUNT; k++)
+                            expected[k] = nullptr;
+                    EXPECT_EQ(Client::fusedA2APeerGroup(mode, 0, mask, rank, j, group), expected);
+                }
+    EXPECT_EQ(Client::fusedAGDrain(0), FUSED_A2A_DRAIN_RECV | FUSED_A2A_DRAIN_SEND);
+}
+
+TEST(AGGemmDirect, QueueFieldsOfTheOtherRanksOfTheCardAreCleared)
+{
+    FusedA2APeerFields group;
+    for(size_t k = 0; k < group.size(); k++)
+        group[k] = reinterpret_cast<void*>(0x1000 * (k + 1));
+    // Four ranks on two cards: {0, 1} and {2, 3}.
+    for(size_t rank = 0; rank < 4; rank++)
+        for(size_t j = 0; j < 4; j++)
+        {
+            SCOPED_TRACE(concatenate(rank, " ", j));
+            const uint32_t mask   = rank < 2 ? 0x3u : 0xCu;
+            auto           result = Client::fusedA2APeerGroup(
+                FusedA2A::AGGemm, Client::kAGGemmDirectRead, mask, rank, j, group);
+            const bool cleared = j != rank && (j >> 1) == (rank >> 1);
+            for(size_t k = 0; k < group.size(); k++)
+                EXPECT_EQ(result[k] == nullptr, cleared && k >= FUSED_A2A_SLOT_QUEUE_BUF) << k;
+        }
+    EXPECT_EQ(Client::fusedAGDrain(Client::kAGGemmDirectRead),
+              FUSED_A2A_DRAIN_RECV | FUSED_A2A_DRAIN_SEND | FUSED_A2A_DRAIN_DIRECT_READ);
+}
+
 TEST(AGGemmCommBuffers, Poison)
 {
     auto problemOf = [](int world) {
@@ -943,3 +1146,174 @@ TEST(GemmRSRotatingSlots, AGGemmNeedsNoSecondSlot)
     EXPECT_EQ(Client::fusedRotatingSlots(ag, 1, 0, 1, 1), 1u);
     EXPECT_NO_THROW(Client::checkFusedRotatingSlots(ag, 1, 1, 0, 1, 1));
 }
+
+namespace
+{
+    using Devices = std::vector<std::shared_ptr<Client::DeviceContext>>;
+
+    std::shared_ptr<ContractionProblem> agClientProblem(int world)
+    {
+        auto args = factoryArgs(true, 1);
+        setOption(args, "fused-a2a", FusedA2A::AGGemm);
+        setOption(args, "world", std::vector<int>{world});
+        setOption(args, "fused-a2a-extent", std::vector<int>{512});
+        return Client::ClientProblemFactory(args).problems().at(0);
+    }
+
+    // Rank r's context: no HIP resources, directMask masks[r], a non-null placeholder queue to
+    // every peer when `queues`.
+    Devices agRanks(std::vector<uint32_t> const& masks, int mode, bool queues)
+    {
+        Devices devices;
+        for(size_t r = 0; r < masks.size(); r++)
+        {
+            auto d = std::make_shared<Client::DeviceContext>(
+                static_cast<int>(r), true, 0, std::vector<int>{}, 0, false, mode);
+            d->directMask = masks[r];
+            d->sdmaQueues.resize(masks.size());
+            if(queues)
+                for(auto& q : d->sdmaQueues)
+                    q = std::shared_ptr<Client::SdmaQueue>(
+                        reinterpret_cast<Client::SdmaQueue*>(0x10), [](Client::SdmaQueue*) {});
+            auto in = std::make_shared<ContractionInputs>();
+            in->b   = reinterpret_cast<void*>(0x2000 + 0x100 * r);
+            d->inputArr.push_back(in);
+            devices.push_back(d);
+        }
+        return devices;
+    }
+}
+
+TEST(AGGemmDirectWiring, ContextStoresItsModeAndNothingElseOfIt)
+{
+    for(int mode : {0, 2})
+    {
+        Client::DeviceContext ctx(0, true, 0, std::vector<int>{}, 0, false, mode);
+        EXPECT_EQ(ctx.fusedDirectMode, mode);
+        EXPECT_EQ(ctx.directMask, 0u);
+    }
+    EXPECT_EQ(Client::DeviceContext(0, true).fusedDirectMode, 0);
+}
+
+TEST(AGGemmDirectWiring, ReportListsTheQueueFieldsTheKernargClears)
+{
+    const std::vector<uint32_t> cards = {0x3, 0x3, 0xC, 0xC};
+    auto                        direct = agRanks(cards, 2, true);
+    const std::vector<std::string> expected
+        = {"SENTINEL_FUSED_DIRECT rank=0 mode=2 mask=0x3 nullq=1",
+           "SENTINEL_FUSED_DIRECT rank=1 mode=2 mask=0x3 nullq=0",
+           "SENTINEL_FUSED_DIRECT rank=2 mode=2 mask=0xc nullq=3",
+           "SENTINEL_FUSED_DIRECT rank=3 mode=2 mask=0xc nullq=2"};
+    EXPECT_EQ(Client::fusedAGDirectReport(direct), expected);
+
+    auto sdma = Client::fusedAGDirectReport(agRanks(cards, 0, true));
+    for(size_t r = 0; r < sdma.size(); r++)
+        EXPECT_NE(sdma[r].find("mode=0"), std::string::npos);
+    for(auto const& line : sdma)
+        EXPECT_NE(line.find("nullq=none"), std::string::npos) << line;
+
+    // A rank with no queue to a peer reports it even when no mode clears it.
+    auto none = agRanks(cards, 0, false);
+    EXPECT_NE(Client::fusedAGDirectReport(none)[0].find("nullq=1,2,3"), std::string::npos);
+}
+
+TEST(AGGemmDirectWiring, ReportRefusesAModeNoRankCanUse)
+{
+    // One partition per card.
+    EXPECT_THROW(Client::fusedAGDirectReport(agRanks({0x1, 0x2, 0x4, 0x8}, 2, true)),
+                 std::runtime_error);
+    EXPECT_NO_THROW(Client::fusedAGDirectReport(agRanks({0x1, 0x2, 0x4, 0x8}, 0, true)));
+    // Rank 2 alone on its card does not matter while another rank has a partner.
+    auto lines = Client::fusedAGDirectReport(agRanks({0x3, 0x3, 0x4}, 2, true));
+    EXPECT_NE(lines[2].find("nullq=none"), std::string::npos) << lines[2];
+}
+
+TEST(AGGemmDirectWiring, ReportRefusesRanksThatDisagreeOnTheirQueues)
+{
+    EXPECT_THROW(Client::fusedAGDirectReport(agRanks({0x3, 0x2, 0xC, 0xC}, 2, true)),
+                 std::runtime_error);
+    EXPECT_NO_THROW(Client::fusedAGDirectReport(agRanks({0x3, 0x2, 0xC, 0xC}, 0, true)));
+}
+
+TEST(AGGemmDirectWiring, ReferenceLeavesTheSourcesTheKernelDoesNotWrite)
+{
+    const std::vector<uint32_t> cards = {0x3, 0x3, 0xC, 0xC};
+    EXPECT_EQ(Client::agGemmUnwrittenSources(agRanks(cards, 2, true)),
+              (std::vector<uint32_t>{0x2, 0x1, 0x8, 0x4}));
+    EXPECT_EQ(Client::agGemmUnwrittenSources(agRanks(cards, 0, true)),
+              (std::vector<uint32_t>{0, 0, 0, 0}));
+}
+
+TEST(AGGemmDirectWiring, PoisonSkipsWhatTheModeKeepsOutOfIt)
+{
+    const std::vector<uint32_t> cards = {0x3, 0x3, 0xC, 0xC};
+    auto         problem  = agClientProblem(4);
+    size_t const segBytes = 2048 * (512 / 4) * 2;
+    for(int mode : {0, 2})
+    {
+        auto                     devices = agRanks(cards, mode, true);
+        Client::GemmRSRecvPoison poison(*problem, devices, true);
+        for(size_t d = 0; d < 4; d++)
+        {
+            SCOPED_TRACE(mode * 10 + d);
+            std::vector<std::pair<size_t, size_t>> expected;
+            for(size_t s = 0; s < 4; s++)
+                if(s != d && !(mode == 2 && s == (d ^ 1)))
+                    expected.emplace_back(s * segBytes, segBytes);
+            EXPECT_EQ(poison.poisonRanges(d), expected);
+        }
+    }
+}
+
+#ifdef TENSILELITE_ENABLE_SDMA
+TEST(AGGemmDirectWiring, RankInputsCarriesTheDrainOfTheMode)
+{
+    auto problem = agClientProblem(2);
+    for(int mode : {0, 2})
+    {
+        auto              devices = agRanks({0x3, 0x3}, mode, false);
+        ContractionInputs scratch;
+        SCOPED_TRACE(mode);
+        if(mode == 0)
+        {
+            try
+            {
+                Client::rankInputs(scratch, *problem, devices, 0, 0);
+                FAIL() << "no queue to the peer";
+            }
+            catch(std::runtime_error const& e)
+            {
+                EXPECT_NE(std::string(e.what()).find("no SDMA queue to rank 1"), std::string::npos)
+                    << e.what();
+            }
+            continue;
+        }
+        ASSERT_NE(Client::rankInputs(scratch, *problem, devices, 0, 0), nullptr);
+        EXPECT_EQ(scratch.fusedA2ADrain,
+                  FUSED_A2A_DRAIN_RECV | FUSED_A2A_DRAIN_SEND
+                      | (mode == 2 ? FUSED_A2A_DRAIN_DIRECT_READ : 0u));
+        EXPECT_EQ(scratch.fusedA2AMyRank, 0u);
+        EXPECT_EQ(scratch.fusedA2APeers[1][FUSED_A2A_SLOT_BUF_PTR],
+                  dynamic_cast<ContractionInputs const&>(*devices[1]->inputArr[0]).b);
+        for(size_t k = FUSED_A2A_SLOT_QUEUE_BUF; k < FUSED_A2A_SLOT_COUNT; k++)
+            EXPECT_EQ(scratch.fusedA2APeers[1][k], nullptr) << k;
+    }
+}
+
+TEST(AGGemmDirectWiring, RankInputsStillNeedsTheQueuesOutsideTheCard)
+{
+    auto              problem = agClientProblem(4);
+    auto              devices = agRanks({0x3, 0x3, 0xC, 0xC}, 2, false);
+    ContractionInputs scratch;
+    try
+    {
+        Client::rankInputs(scratch, *problem, devices, 0, 0);
+        FAIL() << "no queue to rank 2";
+    }
+    catch(std::runtime_error const& e)
+    {
+        EXPECT_NE(std::string(e.what()).find("no SDMA queue to rank 2"), std::string::npos)
+            << e.what();
+    }
+}
+#endif

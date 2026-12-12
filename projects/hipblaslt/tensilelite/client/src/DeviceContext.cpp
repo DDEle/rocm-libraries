@@ -8,12 +8,14 @@
 #include <Tensile/ContractionSolution.hpp>
 #include <Tensile/Utils.hpp>
 
-#ifdef TENSILELITE_ENABLE_SDMA
 #include "FusedA2ATopology.hpp"
+
+#ifdef TENSILELITE_ENABLE_SDMA
 #include "SdmaQueue.hpp"
 #endif
 
 #include <algorithm>
+#include <sstream>
 #include <stdexcept>
 
 namespace TensileLite
@@ -109,10 +111,12 @@ namespace TensileLite
                                      size_t                  commFlagsBytes,
                                      std::vector<int> const& sdmaPeers,
                                      int                     sdmaRotate,
-                                     bool                    fusedA2ADirect)
+                                     bool                    fusedA2ADirect,
+                                     int                     fusedDirectMode)
             : deviceId(deviceId)
             , adapter(std::make_shared<hip::SolutionAdapter>())
             , commFlagsBytes(commFlagsBytes)
+            , fusedDirectMode(fusedDirectMode)
         {
             try
             {
@@ -141,7 +145,7 @@ namespace TensileLite
                         if(pe != hipSuccess && pe != hipErrorPeerAccessAlreadyEnabled)
                             HIP_CHECK_EXC(pe);
                     }
-                    if(fusedA2ADirect)
+                    if(fusedA2ADirect || fusedDirectMode != 0)
                     {
                         std::vector<PciBusId> peerIds;
                         for(int peer : sdmaPeers)
@@ -151,7 +155,11 @@ namespace TensileLite
 
                     const uint32_t node    = sdmaNodeIdForDevice(deviceId);
                     const size_t   engines = sdmaRecommendedEngineCount(deviceId, sdmaPeers);
-                    const auto     plan = sdmaQueuePlan(sdmaPeers, deviceId, directMask, engines);
+                    const auto     plan
+                        = fusedDirectMode != 0
+                              ? fusedAGQueuePlan(
+                                  sdmaPeers, deviceId, directMask, engines, fusedDirectMode)
+                              : sdmaQueuePlan(sdmaPeers, deviceId, directMask, engines);
                     sdmaQueues.resize(sdmaPeers.size());
                     for(SdmaQueuePlan const& q : plan)
                     {
@@ -273,6 +281,79 @@ namespace TensileLite
                                 ". Raise RotatingBufferSize."));
         }
 
+        FusedA2APeerFields fusedA2APeerGroup(FusedA2A           mode,
+                                             int                directMode,
+                                             uint32_t           directMask,
+                                             size_t             rank,
+                                             size_t             j,
+                                             FusedA2APeerFields group)
+        {
+            const bool direct = mode == FusedA2A::GemmA2A
+                                    ? ((directMask >> j) & 1u) != 0
+                                    : mode == FusedA2A::AGGemm
+                                          && ((fusedAGDirectSources(directMode, directMask, rank) >> j) & 1u);
+            if(direct)
+                for(size_t k = FUSED_A2A_SLOT_QUEUE_BUF; k < FUSED_A2A_SLOT_COUNT; k++)
+                    group[k] = nullptr;
+            return group;
+        }
+
+        std::vector<std::string>
+            fusedAGDirectReport(std::vector<std::shared_ptr<DeviceContext>> const& devices)
+        {
+            std::vector<std::string> lines;
+            bool                     anySource = false;
+            FusedA2APeerFields       group;
+            group.fill(reinterpret_cast<void*>(0x1));
+            for(size_t r = 0; r < devices.size(); r++)
+            {
+                auto const& ctx = *devices[r];
+                std::string nullQueues;
+                for(size_t j = 0; j < devices.size(); j++)
+                {
+                    const bool direct = fusedA2APeerGroup(FusedA2A::AGGemm,
+                                                          ctx.fusedDirectMode,
+                                                          ctx.directMask,
+                                                          r,
+                                                          j,
+                                                          group)[FUSED_A2A_SLOT_QUEUE_BUF]
+                                        == nullptr;
+                    if(j != r && (direct || j >= ctx.sdmaQueues.size() || !ctx.sdmaQueues[j]))
+                        nullQueues += (nullQueues.empty() ? "" : ",") + std::to_string(j);
+                    anySource |= j != r && direct;
+                }
+                std::ostringstream line;
+                line << "SENTINEL_FUSED_DIRECT rank=" << r << " mode=" << ctx.fusedDirectMode
+                     << " mask=0x" << std::hex << ctx.directMask << std::dec
+                     << " nullq=" << (nullQueues.empty() ? "none" : nullQueues);
+                lines.push_back(line.str());
+            }
+            std::vector<int>      modes;
+            std::vector<uint32_t> masks;
+            for(auto const& d : devices)
+            {
+                modes.push_back(d->fusedDirectMode);
+                masks.push_back(d->directMask);
+            }
+            if(auto error = fusedAGDirectSymmetryError(modes, masks); !error.empty())
+                throw std::runtime_error("[fused-a2a] --fused-a2a-direct: " + error + ".");
+            if(!devices.empty() && devices[0]->fusedDirectMode != kAGGemmDirectSdma && !anySource)
+                throw std::runtime_error(
+                    "[fused-a2a] --fused-a2a-direct: no rank shares its card with another rank of "
+                    "the world, so no source would be read in place.");
+            return lines;
+        }
+
+        std::vector<uint32_t>
+            agGemmUnwrittenSources(std::vector<std::shared_ptr<DeviceContext>> const& devices)
+        {
+            std::vector<uint32_t> unwritten;
+            for(size_t d = 0; d < devices.size(); d++)
+                unwritten.push_back(
+                    fusedAGDirectSources(devices[d]->fusedDirectMode, devices[d]->directMask, d));
+            return unwritten;
+        }
+
         ProblemInputs const* rankInputs(ContractionInputs&                                 scratch,
                                         ContractionProblem const&                          problem,
                                         std::vector<std::shared_ptr<DeviceContext>> const& devices,
@@ -303,20 +384,22 @@ namespace TensileLite
                                                          " was requested."));
                 auto const& peer
                     = dynamic_cast<ContractionInputs const&>(*devices[j]->inputArr[slot]);
-                auto const& queue
-                    = mode == FusedA2A::GemmA2A && ((devices[rank]->directMask >> j) & 1u)
-                          ? nullptr
-                          : devices[rank]->sdmaQueues[j];
-                const HsaQueueResource* q = queue ? &queue->queueResource() : nullptr;
-                scratch.fusedA2APeers[j]
-                    = {(char*)devices[j]->commFlags + channel * FUSED_A2A_FLAG_BLOCK_BYTES,
-                       (mode != FusedA2A::A2AGemm && mode != FusedA2A::AGGemm) || j == rank
-                           ? peer.a2aBuf
-                           : const_cast<void*>(peer.b),
-                       queue ? queue->ringBase() : nullptr,
-                       q ? (void*)q->Queue_read_ptr_aql : nullptr,
-                       q ? (void*)q->Queue_write_ptr_aql : nullptr,
-                       q ? (void*)q->Queue_DoorBell_aql : nullptr};
+                auto const&             queue = devices[rank]->sdmaQueues[j];
+                const HsaQueueResource* q     = queue ? &queue->queueResource() : nullptr;
+                scratch.fusedA2APeers[j]      = fusedA2APeerGroup(
+                    mode,
+                    devices[rank]->fusedDirectMode,
+                    devices[rank]->directMask,
+                    rank,
+                    j,
+                    {(char*)devices[j]->commFlags + channel * FUSED_A2A_FLAG_BLOCK_BYTES,
+                          (mode != FusedA2A::A2AGemm && mode != FusedA2A::AGGemm) || j == rank
+                              ? peer.a2aBuf
+                              : const_cast<void*>(peer.b),
+                          queue ? queue->ringBase() : nullptr,
+                          q ? (void*)q->Queue_read_ptr_aql : nullptr,
+                          q ? (void*)q->Queue_write_ptr_aql : nullptr,
+                          q ? (void*)q->Queue_DoorBell_aql : nullptr});
             }
             if(mode == FusedA2A::A2AGemm && world > 1)
             {
@@ -329,7 +412,11 @@ namespace TensileLite
             }
             if(mode == FusedA2A::AGGemm)
                 for(size_t j = 0; j < world; j++)
-                    if(j != rank && !devices[rank]->sdmaQueues[j])
+                    if(j != rank && !devices[rank]->sdmaQueues[j]
+                       && !((fusedAGDirectSources(
+                                 devices[rank]->fusedDirectMode, devices[rank]->directMask, rank)
+                             >> j)
+                            & 1u))
                         throw std::runtime_error(concatenate("[fused-a2a] device ",
                                                              rank,
                                                              " has no SDMA queue to rank ",
@@ -338,7 +425,9 @@ namespace TensileLite
 #endif
             scratch.fusedA2ACounter = scratch.Synchronizer;
             scratch.fusedA2AMyRank  = (uint32_t)rank;
-            scratch.fusedA2ADrain   = FUSED_A2A_DRAIN_RECV | FUSED_A2A_DRAIN_SEND;
+            scratch.fusedA2ADrain   = mode == FusedA2A::AGGemm
+                                          ? fusedAGDrain(devices[rank]->fusedDirectMode)
+                                          : FUSED_A2A_DRAIN_RECV | FUSED_A2A_DRAIN_SEND;
             return &scratch;
         }
 
@@ -367,18 +456,26 @@ namespace TensileLite
             }
         }
 
+        std::vector<std::pair<size_t, size_t>> GemmRSRecvPoison::poisonRanges(size_t d) const
+        {
+            auto const&    ctx       = *m_devices[d];
+            auto const&    recv      = m_gemm->tensors()[ContractionProblemGemm::TENSOR::A2A_BUF];
+            size_t const   slotBytes = recv.strides()[2] * static_cast<size_t>(recv.elementBytes());
+            const uint32_t skip      = fusedAGDirectSources(ctx.fusedDirectMode, ctx.directMask, d);
+            std::vector<std::pair<size_t, size_t>> ranges;
+            for(size_t s = 0; s < m_gemm->world(); s++)
+                if(s != d && !((skip >> s) & 1u))
+                    ranges.emplace_back(s * slotBytes, slotBytes);
+            return ranges;
+        }
+
         void GemmRSRecvPoison::fill(size_t d, size_t slot)
         {
-            auto&        ctx       = *m_devices[d];
-            auto const&  inputs    = dynamic_cast<ContractionInputs const&>(*ctx.inputArr[slot]);
-            auto const&  recv      = m_gemm->tensors()[ContractionProblemGemm::TENSOR::A2A_BUF];
-            size_t const slotBytes = recv.strides()[2] * static_cast<size_t>(recv.elementBytes());
-            for(size_t s = 0; s < m_gemm->world(); s++)
-                if(s != d)
-                    HIP_CHECK_EXC(hipMemsetAsync(static_cast<char*>(inputs.a2aBuf) + s * slotBytes,
-                                                 0xFF,
-                                                 slotBytes,
-                                                 ctx.stream));
+            auto&       ctx    = *m_devices[d];
+            auto const& inputs = dynamic_cast<ContractionInputs const&>(*ctx.inputArr[slot]);
+            for(auto const& [offset, bytes] : poisonRanges(d))
+                HIP_CHECK_EXC(hipMemsetAsync(
+                    static_cast<char*>(inputs.a2aBuf) + offset, 0xFF, bytes, ctx.stream));
         }
 
         void GemmRSRecvPoison::fillIdle()

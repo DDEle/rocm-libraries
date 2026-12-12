@@ -39,6 +39,8 @@
 #include "ClientProblemFactory.hpp"
 #include "DataInitialization.hpp"
 #include "DeviceContext.hpp"
+#include "FusedA2ARewrite.hpp"
+#include "FusedA2ATopology.hpp"
 #include "HardwareMonitorListener.hpp"
 #include "MetaRunListener.hpp"
 #include "ProgressListener.hpp"
@@ -320,6 +322,9 @@ namespace TensileLite
                 ("fused-a2a-drain-recv",     po::value<int>()->default_value(1), "Runtime drainRecv flag passed to the fused kernel (1=on): the kernel exits only once this card's recv buffer is complete.")
                 ("fused-a2a-drain-send",     po::value<int>()->default_value(1), "Runtime drainSend flag passed to the fused kernel (1=on): the kernel exits only once this card's engines have finished reading D[0:AM), so D can be reused on stream order alone. Independent of --fused-a2a-drain-recv.")
                 ("fused-a2a-sdma-rotate",    po::value<int>(), "Fused A2A, gfx942 and gfx950: move each remote peer SDMA queue this many steps along the even xGMI engines 2,4,...,14 from its KFD recommendation; nonzero requires 14 xGMI SDMA engines; the loopback queue uses engine 0. Ignored on other architectures, which spread the remote peer queues over the engines of the recommended mask, engine 0 included; a gfx1250 rank with more remote ranks than those engines opens no queue to the ranks on its own card. Defaults to -1.")
+                ("fused-a2a-direct",         po::value<int>()->default_value(0), "AGGemm on gfx1250: 0 = every peer through SDMA; 2 = a source on this rank's card is read in place: no SDMA queue to it, no gather copy, no wait.")
+                ("fused-a2a-rewrite-b",      po::value<int>()->default_value(0), "AGGemm: after the run iteration's launches and validation, repeat this many rounds (at most 15) of: rewrite the B of every rank and rotating slot with new content (every element differs from the previous round, ranks differ, each slot holds the round's content times 2^slot), poison the gather buffers, launch once per rotating slot, validate every slot against a recomputed CPU reference. Needs validation, BF16 D and beta 0. 0 = off. The CPU GEMM of every rank runs once per round: use a small K.")
+                ("fused-a2a-rewrite-seed",   po::value<uint64_t>()->default_value(1), "Seed of the --fused-a2a-rewrite-b content.")
                 ("fused-a2a-launch-delay",   po::value<std::string>()->default_value(""), "Fused A2A: <rank>:<microseconds>; in every launch round the host launches that rank's kernels last, after sleeping this long. Rank must exist in every selected problem. Empty: no delay.")
                 ("numa-bind",                po::value<int>(), "nonzero: the process allocates with MPOL_LOCAL (memory stays on the node it is first touched from, out of automatic NUMA balancing); 0: system default policy. Defaults to 1 with --fused-a2a or a world above 1, else 0.")
                 ("use-default-stream",       po::value<bool>()->default_value(false), "Use default Hip stream to run kernels.")
@@ -1047,6 +1052,21 @@ int main(int argc, const char* argv[])
         throw std::runtime_error("--a2a-staging-keep applies only with --fused-a2a A2AGemm");
     if(!fusedA2A && args.count("fused-a2a-sdma-rotate"))
         throw std::runtime_error("--fused-a2a-sdma-rotate applies only with --fused-a2a");
+    const int fusedDirectMode = args["fused-a2a-direct"].as<int>();
+    if(!fusedA2A && fusedDirectMode != 0)
+        throw std::runtime_error("--fused-a2a-direct applies only with --fused-a2a=AGGemm");
+    const int      rewriteRounds = args["fused-a2a-rewrite-b"].as<int>();
+    const uint64_t rewriteSeed   = args["fused-a2a-rewrite-seed"].as<uint64_t>();
+    if(rewriteRounds != 0)
+    {
+        if(fusedMode != FusedA2A::AGGemm)
+            throw std::runtime_error("--fused-a2a-rewrite-b applies only with --fused-a2a=AGGemm");
+        if(rewriteRounds < 0 || rewriteRounds > (int)kRewriteMaxRounds)
+            throw std::runtime_error(concatenate(
+                "--fused-a2a-rewrite-b must be 0..", kRewriteMaxRounds, ", got ", rewriteRounds));
+        if(args["num-elements-to-validate"].as<int>() == 0)
+            throw std::runtime_error("--fused-a2a-rewrite-b needs --num-elements-to-validate=-1");
+    }
     int launchDelayRank = -1;
     int launchDelayUs   = 0;
     {
@@ -1083,9 +1103,14 @@ int main(int argc, const char* argv[])
     {
         ScopedTimer timer("hip_initialization");
         hardware     = GetHardware(args);
+        const bool gfx1250 = hardware->archName().find("gfx1250") != std::string::npos;
+        if(fusedA2A)
+            if(auto const error = fusedAGDirectModeError(
+                   fusedDirectMode, fusedMode == FusedA2A::AGGemm, gfx1250);
+               !error.empty())
+                throw std::runtime_error("[fused-a2a] " + error);
         const bool fusedA2ADirect
-            = (fusedMode == FusedA2A::GemmA2A || fusedMode == FusedA2A::A2AGemm)
-              && hardware->archName().find("gfx1250") != std::string::npos;
+            = (fusedMode == FusedA2A::GemmA2A || fusedMode == FusedA2A::A2AGemm) && gfx1250;
         size_t world    = 1;
         size_t minWorld = std::numeric_limits<size_t>::max();
         for(int i : problemIdxs)
@@ -1166,8 +1191,12 @@ int main(int argc, const char* argv[])
                                                 fusedA2A ? kCommFlagsBytes : 0,
                                                 fusedA2A ? deviceIds : std::vector<int>{},
                                                 sdmaRotate,
-                                                fusedA2ADirect));
+                                                fusedA2ADirect,
+                                                fusedDirectMode));
     }
+    if(fusedDirectMode != kAGGemmDirectSdma)
+        for(auto const& line : fusedAGDirectReport(devices))
+            std::cout << line << std::endl;
     std::shared_ptr<DeviceContext>              device0 = devices[0];
     std::vector<std::shared_ptr<DeviceContext>> active;
 
@@ -1291,6 +1320,7 @@ int main(int argc, const char* argv[])
     MetaRunListener listeners;
     std::shared_ptr<BenchmarkTimer>        benchmarkTimer;
     std::shared_ptr<SynchronizerValidator> synchronizerValidator;
+    std::shared_ptr<ReferenceValidator>    referenceValidator;
     float                                  flushTimeMs{};
 
     {
@@ -1311,7 +1341,7 @@ int main(int argc, const char* argv[])
             // reverse, so the dirty-buffer verdict lands after the reference
             // one rather than being overwritten by it.
             synchronizerValidator = std::make_shared<SynchronizerValidator>(args);
-            auto referenceValidator = std::make_shared<ReferenceValidator>(args);
+            referenceValidator = std::make_shared<ReferenceValidator>(args);
             synchronizerValidator->setSplit(&problemFactory);
             referenceValidator->setSplit(&problemFactory);
             listeners.addListener(synchronizerValidator);
@@ -1591,8 +1621,9 @@ int main(int argc, const char* argv[])
                 size_t warmupInvocations    = listeners.numWarmupRuns();
                 size_t syncs                = listeners.numSyncs();
                 size_t enq                  = listeners.numEnqueuesPerSync();
-                size_t maxRotatingBufferNum
-                    = fusedRotatingSlots(*problem, warmupInvocations, kProfilerRuns, syncs, enq);
+                size_t maxRotatingBufferNum = rewriteRotatingSlots(
+                    fusedRotatingSlots(*problem, warmupInvocations, kProfilerRuns, syncs, enq),
+                    rewriteRounds);
 
                 {
                     // Nothing may still be writing into the previous problem's outputs.
@@ -1757,6 +1788,10 @@ int main(int argc, const char* argv[])
                                                     kProfilerRuns,
                                                     syncs,
                                                     enq);
+                            if(rewriteRounds > 0)
+                                if(auto error = rewriteSlotsError(device0->inputArr.size());
+                                   !error.empty())
+                                    throw std::runtime_error(error);
                             resetCommBuffers(*problem, active);
                             while(listeners.needMoreRunsInSolution())
                             {
@@ -2042,6 +2077,104 @@ int main(int argc, const char* argv[])
                                               << recvPoison.idleFills() << " idle fills, "
                                               << recvPoison.launchFills()
                                               << " fills after a launch" << std::endl;
+
+                                if(rewriteRounds > 0 && iterationLaunched)
+                                {
+                                    ScopedTimer timer("fused_rewrite_b");
+                                    if(referenceValidator == nullptr)
+                                        throw std::runtime_error(
+                                            "--fused-a2a-rewrite-b needs the reference validation.");
+                                    auto const& gemm
+                                        = dynamic_cast<ContractionProblemGemm const&>(*problem);
+                                    const size_t slots = device0->inputArr.size();
+                                    const size_t bytes = gemm.b().totalAllocatedBytes();
+                                    std::vector<uint8_t> staged(bytes);
+                                    auto const syncAll = [&] {
+                                        forEachDevice(active, [](DeviceContext&) {
+                                            HIP_CHECK_EXC(hipDeviceSynchronize());
+                                        });
+                                    };
+                                    for(size_t round = 1; round <= (size_t)rewriteRounds; round++)
+                                    {
+                                        syncAll();
+                                        std::vector<std::vector<uint8_t>> shards(
+                                            active.size(), std::vector<uint8_t>(bytes));
+                                        for(size_t d = 0; d < active.size(); d++)
+                                        {
+                                            rewriteFillShard(rewriteSeed,
+                                                             round,
+                                                             d,
+                                                             0,
+                                                             reinterpret_cast<uint16_t*>(
+                                                                 shards[d].data()),
+                                                             bytes / 2);
+                                            ScopedDevice device(active[d]->deviceId);
+                                            for(size_t slot = 0; slot < slots; slot++)
+                                            {
+                                                rewriteFillShard(rewriteSeed,
+                                                                 round,
+                                                                 d,
+                                                                 rewriteSlotShift(slot),
+                                                                 reinterpret_cast<uint16_t*>(
+                                                                     staged.data()),
+                                                                 bytes / 2);
+                                                auto const& in = dynamic_cast<ContractionInputs const&>(
+                                                    *active[d]->inputArr[slot]);
+                                                HIP_CHECK_EXC(hipMemcpy(const_cast<void*>(in.b),
+                                                                        staged.data(),
+                                                                        bytes,
+                                                                        hipMemcpyHostToDevice));
+                                            }
+                                        }
+                                        syncAll();
+                                        recvPoison.fillIdle();
+                                        recvPoison.validateBefore(launchIdx + slots);
+
+                                        const size_t firstLaunch = launchIdx;
+                                        for(size_t j = 0; j < slots; j++)
+                                        {
+                                            rotateAndSelect();
+                                            launchAll(nullptr, nullptr, 0);
+                                        }
+
+                                        const auto referenceStart = TimingClock::now();
+                                        referenceValidator->setAGShards(std::move(shards));
+                                        const double referenceSeconds
+                                            = std::chrono::duration<double>(TimingClock::now()
+                                                                            - referenceStart)
+                                                  .count();
+                                        syncAll();
+
+                                        size_t bad = 0;
+                                        for(size_t slot :
+                                            rewriteLaunchSlots(firstLaunch, slots, slots))
+                                            bad += referenceValidator->validateAGSlot(
+                                                slot, rewriteSlotShift(slot));
+                                        std::cout << "SENTINEL_REWRITE_B round=" << round << "/"
+                                                  << rewriteRounds << " seed=" << rewriteSeed
+                                                  << " slots=" << slots << " launches=" << slots
+                                                  << " reference_s=" << referenceSeconds
+                                                  << " bad_slots=" << bad
+                                                  << " result=" << (bad == 0 ? "OK" : "FAIL")
+                                                  << std::endl;
+                                    }
+                                    referenceValidator->restoreAGShards();
+                                    for(size_t d = 0; d < active.size(); d++)
+                                    {
+                                        ScopedDevice device(active[d]->deviceId);
+                                        for(size_t slot = 0; slot < slots; slot++)
+                                        {
+                                            auto const& in = dynamic_cast<ContractionInputs const&>(
+                                                *active[d]->inputArr[slot]);
+                                            HIP_CHECK_EXC(
+                                                hipMemcpy(const_cast<void*>(in.b),
+                                                          referenceValidator->originalAGShards()[d],
+                                                          bytes,
+                                                          hipMemcpyHostToDevice));
+                                        }
+                                    }
+                                    syncAll();
+                                }
 
                                 // Attribution only: wait for everything this iteration queued
                                 // (e.g. warmups 1..N-1 with SyncsPerBenchmark: 0) under its own

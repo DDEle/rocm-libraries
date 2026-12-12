@@ -39,6 +39,7 @@ target_sources(tensilelite-tests
         "${CMAKE_CURRENT_SOURCE_DIR}/ExactLogicLibrary_test.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/FusedA2AKernArg_test.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/FusedA2AProblem_test.cpp"
+        "${CMAKE_CURRENT_SOURCE_DIR}/FusedA2ARewrite_test.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/Float8ConversionArguments_test.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/FusedA2ATopology_test.cpp"
         "${CMAKE_CURRENT_SOURCE_DIR}/HardwareMonitor_test.cpp"
@@ -165,6 +166,9 @@ endif()
 target_include_directories(tensilelite-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 target_include_directories(tensilelite-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../../clients/common/include")
 target_include_directories(tensilelite-tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../client/include")
+if(TENSILELITE_ENABLE_SDMA AND NOT WIN32)
+    target_compile_definitions(tensilelite-tests PRIVATE TENSILELITE_ENABLE_SDMA)
+endif()
 
 target_link_libraries(tensilelite-tests
     PUBLIC

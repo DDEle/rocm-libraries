@@ -82,14 +82,13 @@ from .Components.LraTileAssignment import mx2dFreeOffset
 from .Components.GL2Prefetch import GL2PrefetchLoad
 from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.GlobalWriteBatch import GlobalWriteBatchWriter, emitFusedA2AGate, FusedA2ADirect, \
-    emitFusedA2ADirectPrologue, emitFusedRSGate, emitFusedRSRecvWait, emitFusedAGBandWait, fusedA2ALoadFlagBase, \
-    fusedA2ALoadFlagBaseByRank
+    emitFusedA2ADirectPrologue, emitFusedRSGate, emitFusedRSRecvWait, emitFusedAGBandWait, fusedA2ALoadFlagBase
 from .Components.Subtile import SubtileModTileStore
 from .Components.Subtile.SubtileScaleEmit import modTileDim, modTileRequire, OddScaleSchemeError
 from .Components.Signature import FUSED_A2A_A2AGEMM_DONE_OFFSET, FUSED_A2A_A2AGEMM_FLAG_OFFSET, \
     FUSED_A2A_AGGEMM_DONE_OFFSET, FUSED_A2A_COUNTER3_OFFSET, FUSED_A2A_CURSOR_BYTES, \
-    FUSED_A2A_DRAIN_SEND, FUSED_A2A_LINE_BYTES, FUSED_A2A_MAX_RANKS, FUSED_A2A_TAIL_COPY_BYTES, PEER_GROUP_BYTES, \
-    fusedA2AKernArgLayout
+    FUSED_A2A_DRAIN_DIRECT_READ, FUSED_A2A_DRAIN_SEND, FUSED_A2A_LINE_BYTES, FUSED_A2A_MAX_RANKS, \
+    FUSED_A2A_TAIL_COPY_BYTES, PEER_GROUP_BYTES, fusedA2AKernArgLayout
 from .Components.SdmaPacketEmitter import ATOMIC_PACKET_DWORDS, COPY_DW_DST, COPY_DW_SRC, \
     COPY_PACKET_DWORDS, SIGNAL_DW_ADDR, SdmaPacketEmitter
 from .Components.SdmaRingEmitter import CURSOR_PAIR_BYTES, OFF_bufPtr, OFF_flagPtr, OFF_queueBuf, \
@@ -11592,6 +11591,7 @@ class KernelWriterAssembly(KernelWriter):
     exitLbl = Label(self.labels.getNameInc("ag_enqueue_exit"), "")
     toExit  = exitLbl.getLabelName()
     qLoop   = Label(self.labels.getNameInc("ag_enqueue_queue_loop"), "one source queue per pass")
+    nextLbl = Label(self.labels.getNameInc("ag_enqueue_next_queue"), "")
 
     rankW = self.sgprPool.checkOutAligned(2, 2, tag="agEnq_rankW", preventOverflow=False)
     rank, world = rankW, rankW + 1
@@ -11673,6 +11673,10 @@ class KernelWriterAssembly(KernelWriter):
                        comment="peer group offset = source * %u" % PEER_GROUP_BYTES))
     module.add(SLShiftLeftB32(dst=sgpr(curOff), shiftHex=int(log2(CURSOR_PAIR_BYTES)), src=sgpr(src),
                               comment="cursor pair offset = source * %u" % CURSOR_PAIR_BYTES))
+    module.add(peerLoad(ring.groupImm, SLoadB64, sgpr(cached, 2), peerGrp, OFF_queueBuf, "queueBuf pointer"))
+    module.add(SWaitCnt(kmcnt=0, comment="wait queueBuf pointer"))
+    module.add(SCmpEQU64(src0=sgpr(cached, 2), src1=0, comment="no queue to this source?"))
+    module.add(SCBranchSCC1(labelName=nextLbl.getLabelName(), comment="no queue: nothing to enqueue"))
     self.a2aOneLane(kernel, module, lambda m: ring.emitSeedCursorsAndCache(
         m, self, peerGrp, "FusedCounterPtr", curOff, cached))
     module.add(SMulI32(dst=sgpr(size), src0=sgpr("FusedTokenTiles"), src1=bandBytes,
@@ -11733,6 +11737,7 @@ class KernelWriterAssembly(KernelWriter):
     for reg in (ownQuad, srcB, pending, cur, pad, peerGrp, src, size):
       self.sgprPool.checkIn(reg)
 
+    module.add(nextLbl)
     module.add(SAddU32(dst=sgpr(i), src0=sgpr(i), src1=numWaves, comment="next queue of this wave"))
     module.add(SCmpLtU32(src0=sgpr(i), src1=sgpr(nq), comment="queue left?"))
     module.add(SCBranchSCC1(labelName=qLoop.getLabelName(), comment="next queue"))
@@ -11765,17 +11770,18 @@ class KernelWriterAssembly(KernelWriter):
 
     endLbl    = Label(self.labels.getNameInc("ag_setup_base_end"), "fused-AG wait: end")
     remoteLbl = Label(self.labels.getNameInc("ag_setup_base_remote"), "")
+    sourceLbl = Label(self.labels.getNameInc("ag_setup_base_source"), "")
     applyLbl  = Label(self.labels.getNameInc("ag_setup_base_apply"), "")
 
     module.add(SCmpEQU32(src0=sgpr("FusedNShard"), src1=nToken, comment="fused-AG wait: begin"))
     module.add(SCBranchSCC1(labelName=endLbl.getLabelName(), comment="one rank: base unchanged"))
-    with self.allocTmpSgpr(10, alignment=4, tag="agSetupBase") as tmpSgprInfo:
-      flagBase, delta, tmp, rank, groupOff = (tmpSgprInfo.idx + i for i in (0, 4, 6, 8, 9))
+    with self.allocTmpSgpr(12, alignment=4, tag="agSetupBase") as tmpSgprInfo:
+      flagBase, delta, tmp, rank, groupOff, srcOff, drain = (tmpSgprInfo.idx + i for i in (0, 4, 6, 8, 9, 10, 11))
       module.add(SLoadB32(dst=sgpr(rank), base=sgpr("KernArgAddress", 2),
                           soffset=hex(fusedBase + layout["FusedMyRank"]), comment="myRank"))
       module.add(SWaitCnt(kmcnt=0, comment="wait myRank"))
       module.add(SCmpLtI32(src0=sgpr("FusedAGSrc"), src1=0, comment="own segment?"))
-      module.add(SCBranchSCC0(labelName=remoteLbl.getLabelName(), comment="remote unit"))
+      module.add(SCBranchSCC0(labelName=sourceLbl.getLabelName(), comment="remote unit"))
 
       module.addComment1("AG: local unit")
       module.add(SMulI32(dst=sgpr(tmp), src0=sgpr(rank), src1=sgpr("FusedNShard"), comment="myRank * segN"))
@@ -11787,9 +11793,38 @@ class KernelWriterAssembly(KernelWriter):
       module.add(SSubBU32(dst=sgpr(delta + 1), src0=0, src1=sgpr(delta + 1), comment="delta (hi)"))
       module.add(SBranch(labelName=applyLbl.getLabelName(), comment="no wait"))
 
+      module.addComment1("AG: remote unit, a source without a queue is read in place")
+      module.add(sourceLbl)
+      module.add(SMulI32(dst=sgpr(groupOff), src0=sgpr(rank), src1=PEER_GROUP_BYTES, comment="own peer group offset"))
+      module.add(SMulI32(dst=sgpr(srcOff), src0=sgpr("FusedAGSrc"), src1=PEER_GROUP_BYTES,
+                         comment="source peer group offset"))
+      fusedA2ALoadFlagBase(module, self, flagBase, groupOff, wait=False)
+      module.add(peerLoad(fusedBase + layout["peer_0_flagPtr"], SLoadB128, sgpr(delta, 4), srcOff, OFF_bufPtr,
+                          "source B base, queueBuf"))
+      module.add(SLoadB32(dst=sgpr(drain), base=sgpr("KernArgAddress", 2),
+                          soffset=hex(fusedBase + layout["FusedDrain"]), comment="FusedDrain"))
+      module.add(SWaitCnt(kmcnt=0, comment="wait own and source peer groups, FusedDrain"))
+      module.add(SCmpEQU64(src0=sgpr(tmp, 2), src1=0, comment="no queue to the source?"))
+      module.add(SCBranchSCC0(labelName=remoteLbl.getLabelName(), comment="queue: wait for the band"))
+      module.add(SAndB32(dst=sgpr(drain), src0=sgpr(drain), src1=FUSED_A2A_DRAIN_DIRECT_READ,
+                         comment="FusedDrain & DIRECT_READ"))
+      module.add(SCmpEQU32(src0=sgpr(drain), src1=0, comment="DIRECT_READ clear?"))
+      module.add(SCBranchSCC1(labelName=remoteLbl.getLabelName(), comment="DIRECT_READ clear: wait for the band"))
+      module.add(SMulI32(dst=sgpr(srcOff), src0=sgpr("FusedAGSrc"), src1=sgpr("FusedNShard"),
+                         comment="source * segN"))
+      module.addModuleAsFlatItems(self.s_mul_u64_u32(sgpr(tmp), sgpr(tmp + 1), sgpr(srcOff), ldb,
+                                                     comment="source * segN * ldb"))
+      module.add(SLShiftLeftB64(dst=sgpr(tmp, 2), src=sgpr(tmp, 2), shiftHex=log2(bpe),
+                                comment="elements -> bytes"))
+      module.add(SSubU32(dst=sgpr(delta), src0=sgpr(delta), src1=sgpr("AddressB"), comment="source B - AddressB (lo)"))
+      module.add(SSubBU32(dst=sgpr(delta + 1), src0=sgpr(delta + 1), src1=sgpr("AddressB+1"),
+                          comment="source B - AddressB (hi)"))
+      module.add(SSubU32(dst=sgpr(delta), src0=sgpr(delta), src1=sgpr(tmp), comment="delta = source B - segment offset (lo)"))
+      module.add(SSubBU32(dst=sgpr(delta + 1), src0=sgpr(delta + 1), src1=sgpr(tmp + 1), comment="delta (hi)"))
+      module.add(SBranch(labelName=applyLbl.getLabelName(), comment="no wait"))
+
       module.addComment1("AG: remote unit, wait for the band")
       module.add(remoteLbl)
-      fusedA2ALoadFlagBaseByRank(module, self, flagBase, rank, groupOff)
       module.add(SSubU32(dst=sgpr(delta), src0=sgpr(flagBase + 2), src1=sgpr("AddressB"),
                          comment="gather buffer - AddressB (lo)"))
       module.add(SSubBU32(dst=sgpr(delta + 1), src0=sgpr(flagBase + 3), src1=sgpr("AddressB+1"),

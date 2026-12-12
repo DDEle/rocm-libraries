@@ -5219,10 +5219,7 @@ namespace TensileLite
            << " PersistentLoopArgsVersion=" << launch.argsVersion << "\n";
     }
 
-    std::vector<KernelInvocation>
-        ContractionSolution::solve(ContractionSolution::Problem const& problem,
-                                   ContractionSolution::Inputs const&  inputs,
-                                   Hardware const&                     hardware) const
+    void ContractionSolution::checkFusedA2A(Problem const& problem, Inputs const& inputs) const
     {
         if(problemType.fusedA2A != problem.fusedA2A())
             throw std::runtime_error("[fused-a2a] solution is " + ToString(problemType.fusedA2A)
@@ -5231,8 +5228,24 @@ namespace TensileLite
            && problem.batchMode() == ContractionProblemGemm::BATCHMODE::POINTER_ARRAY)
             throw std::runtime_error("[fused-a2a] AGGemm does not support pointer-array batches.");
         if(problemType.fusedA2A == FusedA2A::AGGemm
-           && inputs.fusedA2ADrain != (FUSED_A2A_DRAIN_RECV | FUSED_A2A_DRAIN_SEND))
+           && !fusedA2AAGGemmDrainValid(inputs.fusedA2ADrain))
             throw std::runtime_error("[fused-a2a] AGGemm requires drain-recv and drain-send.");
+        if(problemType.fusedA2A == FusedA2A::AGGemm
+           && !fusedA2AAGGemmQueuesValid(inputs.fusedA2ADrain,
+                                         inputs.fusedA2APeers,
+                                         problem.world(),
+                                         inputs.fusedA2AMyRank))
+            throw std::runtime_error(
+                "[fused-a2a] AGGemm: a source without an SDMA queue needs the direct-read drain "
+                "bit.");
+    }
+
+    std::vector<KernelInvocation>
+        ContractionSolution::solve(ContractionSolution::Problem const& problem,
+                                   ContractionSolution::Inputs const&  inputs,
+                                   Hardware const&                     hardware) const
+    {
+        checkFusedA2A(problem, inputs);
         calculateAutoGSU(problem, &hardware);
         if(Debug::Instance().printWinningKernelName())
             std::cout << "Running kernel: " << this->KernelName()

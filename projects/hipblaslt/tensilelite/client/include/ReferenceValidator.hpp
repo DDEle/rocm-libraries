@@ -80,10 +80,18 @@ namespace TensileLite
         ContractionProblemGemm agGemmReferenceProblem(ContractionProblemGemm const& problem);
 
         // For every rank d, recvs[d] is d's gather buffer (A2A_BUF): segment s holds shards[s]
-        // and segment d is zero.
+        // and segment d is zero, as is every segment s in bit mask unwritten[d] (when given).
         void agGemmReferences(ContractionProblemGemm const&      problem,
                               std::vector<void const*> const&    shards,
-                              std::vector<std::vector<uint8_t>>& recvs);
+                              std::vector<std::vector<uint8_t>>& recvs,
+                              std::vector<uint32_t> const&       unwritten = {});
+
+        // agGemmReferences of the BF16 shards with every element times 2^shift.
+        void agGemmScaledReferences(ContractionProblemGemm const&            problem,
+                                    std::vector<std::vector<uint8_t>> const& shards,
+                                    int                                      shift,
+                                    std::vector<std::vector<uint8_t>>&       recvs,
+                                    std::vector<uint32_t> const&             unwritten = {});
 
         class ReferenceValidator : public RunListener
         {
@@ -172,6 +180,24 @@ namespace TensileLite
                 m_split = split;
             }
 
+            // --fused-a2a-rewrite-b, AGGemm: the references follow B of rank r being shards[r]
+            // (slot 0's content): the gathered B, the gather buffers and the CPU GEMM of every
+            // rank. The first call keeps what restoreAGShards puts back.
+            void setAGShards(std::vector<std::vector<uint8_t>> shards);
+
+            // Validates rotating slot `slot` of every rank, whose B is the shards of setAGShards
+            // times 2^shift. Returns whether it found a mismatch.
+            bool validateAGSlot(size_t slot, int shift);
+
+            // The host B of every rank as it was before the first setAGShards.
+            std::vector<void const*> const& originalAGShards() const
+            {
+                return m_agSaved.shards;
+            }
+
+            // The references and shards as they were before the first setAGShards.
+            void restoreAGShards();
+
         protected:
             // Allow lifecycle tests to observe validation without device transfers.
             virtual void validateSlots(std::vector<size_t> const& slots);
@@ -204,6 +230,17 @@ namespace TensileLite
             std::vector<void const*>                    m_agShards;
             std::vector<uint8_t>                        m_agFullB;
             mutable std::optional<ContractionProblemGemm> m_agRefProblem;
+
+            struct AGSaved
+            {
+                bool                              valid = false;
+                std::vector<std::vector<uint8_t>> d;
+                std::vector<std::vector<uint8_t>> recvs;
+                std::vector<uint8_t>              fullB;
+                std::vector<void const*>          shards;
+            };
+            AGSaved                           m_agSaved;
+            std::vector<std::vector<uint8_t>> m_agProbeShards;
 
             // Per device: DataInitialization::inputEpoch() the reference result was last computed with.
             // The reference is recomputed only when the epoch has moved.

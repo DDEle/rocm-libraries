@@ -8,6 +8,7 @@
 #include <numeric>
 #include <vector>
 
+using namespace TensileLite;
 using namespace TensileLite::Client;
 
 namespace
@@ -135,4 +136,111 @@ TEST(FusedA2ATopology, PlanKeepsDirectPeersWithinTheEngines)
             }
         }
     }
+}
+
+TEST(FusedA2ATopology, AGGemmDirectModeRunsOnlyOnAGGemmGfx1250)
+{
+    for(bool aggemm : {false, true})
+        for(bool gfx1250 : {false, true})
+        {
+            EXPECT_EQ(fusedAGDirectModeError(0, aggemm, gfx1250), "");
+            EXPECT_EQ(fusedAGDirectModeError(2, aggemm, gfx1250) == "", aggemm && gfx1250);
+            EXPECT_NE(fusedAGDirectModeError(1, aggemm, gfx1250), "");
+            EXPECT_NE(fusedAGDirectModeError(-1, aggemm, gfx1250), "");
+            EXPECT_NE(fusedAGDirectModeError(3, aggemm, gfx1250), "");
+        }
+}
+
+TEST(FusedA2ATopology, AGGemmDirectSourcesAreTheOtherRanksOfTheCard)
+{
+    for(size_t world : {2, 4, 8})
+    {
+        const auto peers = dpxCards(world);
+        for(size_t rank = 0; rank < world; rank++)
+        {
+            const uint32_t mask = fusedA2ADirectMask(peers[rank], peers);
+            EXPECT_EQ(fusedAGDirectSources(kAGGemmDirectSdma, mask, rank), 0u) << world << " " << rank;
+            EXPECT_EQ(fusedAGDirectSources(kAGGemmDirectRead, mask, rank), 1u << (rank ^ 1))
+                << world << " " << rank;
+        }
+    }
+    // One partition per card: the mask is the rank itself.
+    for(size_t rank = 0; rank < 4; rank++)
+        EXPECT_EQ(fusedAGDirectSources(kAGGemmDirectRead, 1u << rank, rank), 0u);
+}
+
+TEST(FusedA2ATopology, AGGemmDrainSetsDirectReadOnlyToReadInPlace)
+{
+    EXPECT_EQ(fusedAGDrain(kAGGemmDirectSdma), FUSED_A2A_DRAIN_RECV | FUSED_A2A_DRAIN_SEND);
+    EXPECT_EQ(fusedAGDrain(kAGGemmDirectRead),
+              FUSED_A2A_DRAIN_RECV | FUSED_A2A_DRAIN_SEND | FUSED_A2A_DRAIN_DIRECT_READ);
+    for(uint32_t drain = 0; drain < 16; drain++)
+        EXPECT_EQ(fusedA2AAGGemmDrainValid(drain), drain == 3 || drain == 7) << drain;
+}
+
+TEST(FusedA2ATopology, AGGemmPlanOfADirectModeKeepsTheEnginesOfMode0)
+{
+    for(size_t world : {2, 4, 8})
+        for(size_t engines : {3, 6, 7})
+        {
+            const auto peers = dpxCards(world);
+            for(int self = 0; self < (int)world; self++)
+            {
+                SCOPED_TRACE(world * 100 + engines * 10 + self);
+                const uint32_t mask = fusedA2ADirectMask(peers[self], peers);
+                const auto     base = sdmaQueuePlan(iota((int)world), self, 0, engines);
+                {
+                    const auto plan
+                        = fusedAGQueuePlan(iota((int)world), self, mask, engines, kAGGemmDirectRead);
+                    size_t     i    = 0;
+                    for(auto const& q : base)
+                    {
+                        if(q.peer == (size_t)(self ^ 1))
+                            continue;
+                        ASSERT_LT(i, plan.size());
+                        EXPECT_EQ(plan[i].peer, q.peer);
+                        EXPECT_EQ(plan[i].spread, q.spread);
+                        EXPECT_EQ(plan[i].k, q.k);
+                        i++;
+                    }
+                    EXPECT_EQ(i, plan.size());
+                    EXPECT_EQ(plan.size(), base.size() - 1);
+                }
+                const auto same = fusedAGQueuePlan(iota((int)world), self, mask, engines, kAGGemmDirectSdma);
+                ASSERT_EQ(same.size(), base.size());
+                for(size_t i = 0; i < base.size(); i++)
+                {
+                    EXPECT_EQ(same[i].peer, base[i].peer);
+                    EXPECT_EQ(same[i].k, base[i].k);
+                }
+            }
+        }
+}
+
+TEST(FusedA2ATopology, AGGemmPlanKeepsTheLoopbackQueue)
+{
+    const auto peers = dpxCards(4);
+    const auto plan  = fusedAGQueuePlan(iota(4), 2, fusedA2ADirectMask(peers[2], peers), 6, kAGGemmDirectRead);
+    bool       loop = false;
+    for(auto const& q : plan)
+    {
+        EXPECT_NE(q.peer, 3u);
+        loop |= q.peer == 2u;
+    }
+    EXPECT_TRUE(loop);
+}
+
+TEST(FusedA2ATopology, AGGemmDirectSymmetryNeedsOneModeAndMatchingMasks)
+{
+    for(int mode : {kAGGemmDirectSdma, kAGGemmDirectRead})
+    {
+        EXPECT_EQ(fusedAGDirectSymmetryError({mode, mode, mode, mode}, {0x3, 0x3, 0xC, 0xC}), "");
+        EXPECT_EQ(fusedAGDirectSymmetryError({mode, mode, mode}, {0x1, 0x2, 0x4}), "");
+    }
+    EXPECT_NE(fusedAGDirectSymmetryError({kAGGemmDirectSdma, kAGGemmDirectRead}, {0x3, 0x3}), "");
+    EXPECT_NE(fusedAGDirectSymmetryError({kAGGemmDirectRead, kAGGemmDirectRead}, {0x3, 0x2}), "");
+    EXPECT_NE(fusedAGDirectSymmetryError({kAGGemmDirectRead, kAGGemmDirectRead, kAGGemmDirectRead},
+                                         {0x3, 0x3, 0x5}),
+              "");
+    EXPECT_EQ(fusedAGDirectSymmetryError({kAGGemmDirectSdma, kAGGemmDirectSdma}, {0x3, 0x2}), "");
 }

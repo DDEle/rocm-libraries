@@ -3692,10 +3692,17 @@ class GlobalWriteBatchWriter:
     module.add(SAddU64(dst=sgpr(recvBaseS, 2), src0=sgpr(recvBaseS, 2), src1=sgpr(tmp64S, 2),
                        comment="fused-RS COPY: dstBase = recv buffer + dst offset"))
 
-    copyRows = 1 if gemmrsExp("tinycopy") else bandRows
-    module.add(SMulI32(dst=sgpr(outSliceS), src0=sgpr(mS), src1=copyRows,
-                       comment="fused-RS COPY: slice = M * %u" % copyRows))
-    module.add(SMovB32(dst=sgpr(outRectYS), src=copyRows, comment="fused-RS COPY: rect_y = %u" % copyRows))
+    if gemmrsExp("halfsdma"):
+      module.add(SBitcmp1B32(src0=sgpr(bandS), src1=0, comment="GEMMRS_EXP halfsdma: odd band?"))
+      module.add(SCSelectB32(dst=sgpr(outRectYS), src0=1, src1=bandRows,
+                             comment="GEMMRS_EXP halfsdma: rect_y = odd band ? 1 : %u" % bandRows))
+      module.add(SMulI32(dst=sgpr(outSliceS), src0=sgpr(mS), src1=sgpr(outRectYS),
+                         comment="fused-RS COPY: slice = M * rect_y"))
+    else:
+      copyRows = 1 if gemmrsExp("tinycopy") else bandRows
+      module.add(SMulI32(dst=sgpr(outSliceS), src0=sgpr(mS), src1=copyRows,
+                         comment="fused-RS COPY: slice = M * %u" % copyRows))
+      module.add(SMovB32(dst=sgpr(outRectYS), src=copyRows, comment="fused-RS COPY: rect_y = %u" % copyRows))
     module.add(SLShiftRightB32(dst=sgpr(outSrcPitchS), src=sgpr(srcPitchS), shiftHex=pkShift,
                                comment="fused-RS COPY: src_pitch = ldd in packet elements"))
     module.add(SLShiftRightB32(dst=sgpr(outMPkS), src=sgpr(mS), shiftHex=pkShift,

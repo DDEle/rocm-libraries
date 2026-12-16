@@ -38,6 +38,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 namespace TensileLite
@@ -198,6 +199,8 @@ namespace TensileLite
 
             bool m_enabled;
             FusedA2A m_fusedA2A              = FusedA2A::Disabled;
+            // GemmRS: validate() compares only this rank's token segment of D.
+            std::optional<size_t> m_gemmRSRank;
             bool     m_validateAfterEnqueues = false;
 
             int  m_elementsToValidate;

@@ -82,7 +82,7 @@ from .Components.LraTileAssignment import mx2dFreeOffset
 from .Components.GL2Prefetch import GL2PrefetchLoad
 from .Components.ClusterLoad import ClusterLoadTDM
 from .Components.GlobalWriteBatch import GlobalWriteBatchWriter, emitFusedA2AGate, FusedA2ADirect, \
-    emitFusedA2ADirectPrologue, emitFusedRSGate, emitFusedRSRecvWait
+    emitFusedA2ADirectPrologue, emitFusedRSDirectGate, emitFusedRSGate, emitFusedRSRecvWait
 from .Components.Subtile import SubtileModTileStore
 from .Components.Subtile.SubtileScaleEmit import modTileDim, modTileRequire, OddScaleSchemeError
 from .Components.Signature import FUSED_A2A_A2AGEMM_DONE_OFFSET, FUSED_A2A_A2AGEMM_FLAG_OFFSET, \
@@ -23701,9 +23701,9 @@ class KernelWriterAssembly(KernelWriter):
 
 
   def _fusedA2ADirectEligible(self, kernel, edge, vectorWidth):
-    """True for the gfx1250 GemmA2A PUSH replays that carry the direct stores: GSU=1, buffer
+    """True for the gfx1250 GemmA2A / GemmRS PUSH replays that carry the direct stores: GSU=1, buffer
     stores, NonEdge or the full-width edge (Then) replay."""
-    if self.states.version[:2] != (12, 5) or kernel["ProblemType"]["FusedA2A"] != "GemmA2A" \
+    if self.states.version[:2] != (12, 5) or kernel["ProblemType"]["FusedA2A"] not in ("GemmA2A", "GemmRS") \
        or kernel["_GlobalAccumulation"] in ("MultipleBuffer", "MultipleBufferSingleKernel"):
       return False
     if edge and vectorWidth != self.notLocalFullTileElements(kernel)[2][0]:
@@ -23996,22 +23996,32 @@ class KernelWriterAssembly(KernelWriter):
             afterLabel = Label(self.labels.getNameInc("fusedRS_hoist_after"), "")
             emitFusedRSGate(actLoopModule, localLabel.getLabelName())
             self.states.fusedRSTallyLabel = Label(self.labels.getNameInc("fusedRS_counter3"), "")
-            direct = False
           else:
             localLabel = Label(self.labels.getNameInc("fusedA2A_hoist_local"),
                                "fused-A2A hoisted: WG>=AM_tiles -> local")
             afterLabel = Label(self.labels.getNameInc("fusedA2A_hoist_after"),
                                "fused-A2A hoisted: after PUSH/local")
-            direct = self._fusedA2ADirectEligible(kernel, edge, vectorWidth)
             emitFusedA2AGate(actLoopModule, self, localLabel.getLabelName())
+          direct = self._fusedA2ADirectEligible(kernel, edge, vectorWidth)
           # self.states outlives this call, so a mid-pass raise would otherwise leak
           # "PUSH"/"LOCAL" into a subsequent kernel.
           try:
             # PUSH pass
             self.states.fusedA2ADispatchMode = "PUSH"
+            if direct and gemmRS:
+              # GemmRS: a second copy of the PUSH pass carries the direct stores in place of the D
+              # stores, so the first is the all-SDMA store code.
+              directLabel = Label(self.labels.getNameInc("fusedRS_hoist_direct"), "")
+              emitFusedRSDirectGate(actLoopModule, self, directLabel.getLabelName())
+              actLoopModule.add(_emit_batch_loop())
+              actLoopModule.add(SBranch(labelName=afterLabel.getLabelName(), comment="skip local store"))
+              ss.resetState()
+              ss.firstBatch = True
+              biasLocalBarrierInit = False
+              actLoopModule.add(directLabel)
             if direct:
               assert ss.firstBatch and ss.lastCoordOffset1 == 0
-              self.states.fusedA2ADirect = FusedA2ADirect(self)
+              self.states.fusedA2ADirect = FusedA2ADirect(self, dstRank=not gemmRS)
               emitFusedA2ADirectPrologue(actLoopModule, self, self.states.fusedA2ADirect)
             actLoopModule.add(_emit_batch_loop())
             actLoopModule.add(SBranch(labelName=afterLabel.getLabelName(), comment="skip local store"))
@@ -24491,7 +24501,7 @@ class KernelWriterAssembly(KernelWriter):
 
   def addStore(self, kernel, ss, tc: str, addrCalc, sumIdx, tmpS01, edge, elementIdx=None, batchIdx=None,
                wsOffset=0, overrideAfterPrimerRows=0, comment="addStore", forceSlc: bool = False,
-               peerD: bool = False, recv=None):
+               peerD: bool = False, recv=None, addrOnly: bool = False):
     """
     Add stores for the element with addrCalc and sumIdx.
     tmpS01 is a single :temp sGPR
@@ -24505,8 +24515,10 @@ class KernelWriterAssembly(KernelWriter):
     with a system-scope store so that another device sees the data.
     recv (fused-A2A direct stores, tc == 'D' only): (address VGPR, immediate offset) of the
     same data into states.fusedA2ADirect.srdRecv, scope:SCOPE_SYS th:TH_STORE_RT.
+    addrOnly (tc == 'D' only): the SrdD row advance of the D store, without the store.
     """
     assert recv is None or tc == 'D'
+    assert not addrOnly or (tc == 'D' and recv is None and not peerD)
     module = Module("addStore sumIdx %s"%(str(sumIdx)))
     if self.do["GlobalWrite"]:
       # perform vector stores here, so no VI indexing.
@@ -24549,6 +24561,8 @@ class KernelWriterAssembly(KernelWriter):
         if (not peerD and recv is None and ss.optSrdIncForRow and (addrCalc.rowInc or (kernel["CompactLoopStore"] and elementIdx == 0 and batchIdx == 0))):
           module.add(addrCalc.incrementToNextRow(kernel, "D", ss, tmpS01, forceinitrow0=1,
                                                  overrideAfterPrimerRows=overrideAfterPrimerRows))
+        if addrOnly:
+          return module
 
         dataType     = kernel["ProblemType"]["DestDataType"]
         globalOffset = addrCalc.globalOffset if recv is None else recv[1]

@@ -277,6 +277,8 @@ def emitFusedA2ADirectPrologue(module, kw, regs):
 
 def emitFusedRSDirectGate(module, kw, directLabelName):
   """Branch to directLabelName when peer_queueBuf[FusedRSDst] is null."""
+  if gemmrsExp("nosdma") or gemmrsExp("tinycopy"):
+    return
   from .Signature import fusedA2AKernArgLayout
   from .SdmaRingEmitter import OFF_queueBuf, PEER_GROUP_BYTES
   layout = fusedA2AKernArgLayout()
@@ -301,6 +303,9 @@ def emitFusedRSGate(module, recvLabelName):
   module.add(SCBranchSCC1(labelName=recvLabelName, comment="own segment -> RECV pass"))
 
 FUSED_RS_POLL_SLEEP = 16
+
+def gemmrsExp(name):
+  return name in os.environ.get("GEMMRS_EXP", "").split(",")
 
 def fusedA2ALoadFlagBaseByRank(module, kw, flagBaseSgpr, rankSgpr, groupOffSgpr):
   """flagBaseSgpr (4-aligned quad) = peer_<rank>_flagPtr, peer_<rank>_bufPtr; groupOffSgpr = rank's peer
@@ -404,7 +409,7 @@ def emitFusedRSRecvWait(module, kw):
                       comment="fused-RS: FusedRSRecvDelta (hi)"))
   module.add(SCmpEQU32(src0=sgpr(rankW + 1), src1=1, comment="fused-RS: W == 1?"))
   module.add(SCBranchSCC1(labelName=endLabel.getLabelName(), comment="fused-RS: W == 1 -> nothing to receive"))
-  if os.environ.get("GEMMRS_EXP") == "nowait":
+  if gemmrsExp("nowait"):
     module.add(endLabel)
     kw.sgprPool.checkIn(tmp)
     kw.sgprPool.checkIn(flagBase)
@@ -910,7 +915,7 @@ class GlobalWriteBatchWriter:
     assert self._checkAtomicPreconditions()
     module = Module(self.moduleName)
     self._prolog(module)
-    if self.ss.fusedRSRecv and os.environ.get("GEMMRS_EXP") not in ("nowait", "noadd"):
+    if self.ss.fusedRSRecv and not (gemmrsExp("nowait") or gemmrsExp("noadd")):
       self._emitFusedRSRecvAdd(module)
     # The bias/SAV drain ordering prevents store-side LDS traffic from racing
     # cross-wave epilogue reads. Multi-DU emits the drain+barrier before
@@ -3687,9 +3692,10 @@ class GlobalWriteBatchWriter:
     module.add(SAddU64(dst=sgpr(recvBaseS, 2), src0=sgpr(recvBaseS, 2), src1=sgpr(tmp64S, 2),
                        comment="fused-RS COPY: dstBase = recv buffer + dst offset"))
 
-    module.add(SMulI32(dst=sgpr(outSliceS), src0=sgpr(mS), src1=bandRows,
-                       comment="fused-RS COPY: slice = M * %u" % bandRows))
-    module.add(SMovB32(dst=sgpr(outRectYS), src=bandRows, comment="fused-RS COPY: rect_y = %u" % bandRows))
+    copyRows = 1 if gemmrsExp("tinycopy") else bandRows
+    module.add(SMulI32(dst=sgpr(outSliceS), src0=sgpr(mS), src1=copyRows,
+                       comment="fused-RS COPY: slice = M * %u" % copyRows))
+    module.add(SMovB32(dst=sgpr(outRectYS), src=copyRows, comment="fused-RS COPY: rect_y = %u" % copyRows))
     module.add(SLShiftRightB32(dst=sgpr(outSrcPitchS), src=sgpr(srcPitchS), shiftHex=pkShift,
                                comment="fused-RS COPY: src_pitch = ldd in packet elements"))
     module.add(SLShiftRightB32(dst=sgpr(outMPkS), src=sgpr(mS), shiftHex=pkShift,
@@ -4756,7 +4762,10 @@ class GlobalWriteBatchWriter:
                         comment="fused-RS: peer_queueBuf[FusedRSDst]"))
     module.add(SWaitCnt(kmcnt=0, comment="fused-RS: wait peer_queueBuf[FusedRSDst]"))
     module.add(SCmpEQU64(src0=sgpr(dstQueueSgpr, 2), src1=0, comment="fused-RS: no queue to FusedRSDst?"))
-    module.add(SCBranchSCC1(labelName=directBandLabel.getLabelName(), comment="fused-RS: no queue -> no COPY"))
+    if gemmrsExp("nosdma"):
+      module.add(SBranch(labelName=directBandLabel.getLabelName(), comment="fused-RS: GEMMRS_EXP nosdma -> no COPY"))
+    else:
+      module.add(SCBranchSCC1(labelName=directBandLabel.getLabelName(), comment="fused-RS: no queue -> no COPY"))
     self._emitFusedA2ASdmaIssue(module, "FusedRSDst", myRankSgpr, "FusedNShard",
                                 flagBaseSgpr, tmpSgpr, bandSgpr, mt1 * ck)
     module.add(SBranch(labelName=bandDoneLabel.getLabelName(), comment="fused-RS: COPY submitted"))
@@ -4768,7 +4777,10 @@ class GlobalWriteBatchWriter:
 
     self._emitFusedA2ACounter2Election(module, "FusedRSDst", tmpSgpr, notLastLabel.getLabelName())
     module.add(SCmpEQU64(src0=sgpr(dstQueueSgpr, 2), src1=0, comment="fused-RS: no queue to FusedRSDst?"))
-    module.add(SCBranchSCC1(labelName=directTailLabel.getLabelName(), comment="fused-RS: no queue -> no queue tail"))
+    if gemmrsExp("nosdma"):
+      module.add(SBranch(labelName=directTailLabel.getLabelName(), comment="fused-RS: GEMMRS_EXP nosdma -> no queue tail"))
+    else:
+      module.add(SCBranchSCC1(labelName=directTailLabel.getLabelName(), comment="fused-RS: no queue -> no queue tail"))
     self._emitFusedA2AQueueTailAtomics(module, "FusedRSDst", myRankSgpr, flagBaseSgpr, tmpSgpr, peerFlag=False)
     module.add(SBranch(labelName=notLastLabel.getLabelName(), comment="fused-RS: queue tail submitted"))
     module.add(directTailLabel)

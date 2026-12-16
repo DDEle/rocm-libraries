@@ -409,7 +409,7 @@ def emitFusedRSRecvWait(module, kw):
                       comment="fused-RS: FusedRSRecvDelta (hi)"))
   module.add(SCmpEQU32(src0=sgpr(rankW + 1), src1=1, comment="fused-RS: W == 1?"))
   module.add(SCBranchSCC1(labelName=endLabel.getLabelName(), comment="fused-RS: W == 1 -> nothing to receive"))
-  if gemmrsExp("nowait"):
+  if gemmrsExp("nowait") or gemmrsExp("skipwait"):
     module.add(endLabel)
     kw.sgprPool.checkIn(tmp)
     kw.sgprPool.checkIn(flagBase)

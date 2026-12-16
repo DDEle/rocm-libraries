@@ -21,9 +21,10 @@
 ################################################################################
 
 
+import os
 from ..ExecutionPolicy import isPersistent, isPersistentDataParallel
 from rocisa.code import Module, Label, ValueSet
-from rocisa.instruction import SSendMsgRtnB32
+from rocisa.instruction import SSendMsgRtnB32, SCmpLtI32
 from rocisa.container import vgpr, sgpr, SMEMModifiers, replaceHolder, EXEC,\
     VOP3PModifiers, ContinuousRegister
 from rocisa.instruction import SAbsI32, SAddCU32, SAddI32, SAddU32, SAndB32, SBarrier, \
@@ -1756,6 +1757,11 @@ def FusedRSWgRemap(writer, kernel):
         writer.sgprPool.checkIn(sC)
         writer.sgprPool.checkIn(sR)
 
+    if "skipk" in os.environ.get("GEMMRS_EXP", "").split(","):
+        module.add(SCmpLtI32(src0=sgpr("FusedRSDst"), src1=0, comment="GEMMRS_EXP skipk: RECV unit?"))
+        for i in range(writer.states.numSgprSizesSum):
+            module.add(SCSelectB32(dst=sgpr("SizesSum+%u" % i), src0=0, src1=sgpr("SizesSum+%u" % i),
+                                   comment="GEMMRS_EXP skipk: RECV unit -> K = 0"))
     for s in (sT, sX, sO, sB, sQ, sU, sRank):
         writer.sgprPool.checkIn(s)
     return module

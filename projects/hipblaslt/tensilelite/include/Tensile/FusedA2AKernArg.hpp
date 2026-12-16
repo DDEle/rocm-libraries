@@ -45,8 +45,11 @@ namespace TensileLite
     // Twinned with their namesakes in tensilelite/Components/Signature.py.
     constexpr size_t FUSED_A2A_OUTBOUND_OFFSET
         = fusedA2AAlignLine((size_t)FUSED_A2A_MAX_RANKS * sizeof(uint32_t));
-    constexpr size_t FUSED_A2A_FLAG_BLOCK_BYTES
+    constexpr size_t FUSED_A2A_MERGE_OFFSET
         = fusedA2AAlignLine(FUSED_A2A_OUTBOUND_OFFSET + sizeof(uint32_t));
+    constexpr size_t FUSED_A2A_MERGE_BANDS = (size_t)FUSED_A2A_MAX_RANKS * 32;
+    constexpr size_t FUSED_A2A_FLAG_BLOCK_BYTES
+        = fusedA2AAlignLine(FUSED_A2A_MERGE_OFFSET + FUSED_A2A_MERGE_BANDS * sizeof(uint32_t));
     constexpr uint32_t FUSED_A2A_DRAIN_RECV = 1u;
     constexpr uint32_t FUSED_A2A_DRAIN_SEND = 2u;
 

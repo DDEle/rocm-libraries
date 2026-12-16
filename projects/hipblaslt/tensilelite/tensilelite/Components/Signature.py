@@ -83,6 +83,9 @@ FUSED_A2A_COUNTER3_OFFSET = _fusedA2AAlignLine(
     FUSED_A2A_COUNTER2_OFFSET + FUSED_A2A_MAX_RANKS * 4)
 FUSED_A2A_COUNTER1_OFFSET = _fusedA2AAlignLine(FUSED_A2A_COUNTER3_OFFSET + 4)
 FUSED_A2A_OUTBOUND_OFFSET = _fusedA2AAlignLine(FUSED_A2A_MAX_RANKS * 4)
+# FusedA2A=GemmRS FusedRSTwoLevel: merge[band] of the flag block, one u32 per absolute band.
+FUSED_A2A_MERGE_OFFSET = _fusedA2AAlignLine(FUSED_A2A_OUTBOUND_OFFSET + 4)
+FUSED_A2A_MERGE_BANDS = FUSED_A2A_MAX_RANKS * 32
 # FusedA2A=A2AGemm layout of the same block: the cursor region is shared, then the
 # flag block, then numTokenBlocks block tallies and one grid tally, then the election
 # counters, each on the next line past the previous region.

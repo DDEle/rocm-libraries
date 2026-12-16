@@ -1713,6 +1713,7 @@ namespace TensileLite
             s.workspaceSizePerElemC    = d.integer("_WorkspaceSizePerElemC");
             s.workspaceSizePerElemBias = d.integer("_WorkspaceSizePerElemBias");
             s.a2aSubRounds             = int(d.integer("A2ASubRounds", 1));
+            s.fusedRSTwoLevel          = int(d.integer("FusedRSTwoLevel", 0));
             s.activationFused          = d.truthy("ActivationFused");
             s.workGroupMappingXCC      = int(d.integer("WorkGroupMappingXCC"));
             s.workGroupMappingXCCGroup = int(d.integer("WorkGroupMappingXCCGroup"));

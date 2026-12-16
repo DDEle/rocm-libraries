@@ -1651,6 +1651,7 @@ def FusedRSWgRemap(writer, kernel):
 
         R = N0/Cs,  segBands = (N1/Ck)/W,  P = R*(W-1)*segBands,  q, m = u // R, u % R
         u <  P:  b, o = q // (W-1), q % (W-1),  dst = (myRank+1+o) % W,  band = dst*segBands + b
+                 FusedRSTwoLevel: dst = 2*(((myRank>>1) + 1 + (o>>1)) % (W/2)) + (o&1) for o < W-2, myRank^1 for o = W-2
         u >= P:  band = myRank*segBands + q - (W-1)*segBands,  dst = -1
         WorkGroup0 = m*Cs + peer x,  WorkGroup1 = band*Ck + peer y,  FusedRSDst = dst
 
@@ -1730,11 +1731,32 @@ def FusedRSWgRemap(writer, kernel):
                        comment="q - (W-1)*segBands"))
     module.add(SMulI32(dst=sgpr(sT), src0=sgpr(sRank), src1=sgpr("FusedTokenTiles"), comment="myRank*segBands"))
     module.add(SAddU32(dst=sgpr(sQ), src0=sgpr(sQ), src1=sgpr(sT), comment="own band"))
-    module.add(SAddU32(dst=sgpr(sO), src0=sgpr(sO), src1=sgpr(sRank), comment="myRank+o ..."))
-    module.add(SAddU32(dst=sgpr(sO), src0=sgpr(sO), src1=1, comment="... + 1"))
-    module.add(SSubU32(dst=sgpr(sT), src0=sgpr(sO), src1=sgpr(sW)))
-    module.add(SCmpGeU32(src0=sgpr(sO), src1=sgpr(sW)))
-    module.add(SCSelectB32(dst=sgpr(sO), src0=sgpr(sT), src1=sgpr(sO), comment="dst = (myRank+1+o) % W"))
+    if kernel["FusedRSTwoLevel"]:
+        sY = writer.sgprPool.checkOut(1, tag="fusedRSWgRemap_card", preventOverflow=False)
+        sZ = writer.sgprPool.checkOut(1, tag="fusedRSWgRemap_half", preventOverflow=False)
+        module.add(SLShiftRightB32(dst=sgpr(sY), shiftHex=1, src=sgpr(sO), comment="o >> 1"))
+        module.add(SLShiftRightB32(dst=sgpr(sZ), shiftHex=1, src=sgpr(sRank), comment="card = myRank >> 1"))
+        module.add(SAddU32(dst=sgpr(sY), src0=sgpr(sY), src1=sgpr(sZ), comment="card + (o >> 1) ..."))
+        module.add(SAddU32(dst=sgpr(sY), src0=sgpr(sY), src1=1, comment="... + 1"))
+        module.add(SLShiftRightB32(dst=sgpr(sZ), shiftHex=1, src=sgpr(sW), comment="W/2 cards"))
+        module.add(SSubU32(dst=sgpr(sT), src0=sgpr(sY), src1=sgpr(sZ)))
+        module.add(SCmpGeU32(src0=sgpr(sY), src1=sgpr(sZ)))
+        module.add(SCSelectB32(dst=sgpr(sY), src0=sgpr(sT), src1=sgpr(sY), comment="dst card % (W/2)"))
+        module.add(SLShiftLeftB32(dst=sgpr(sY), shiftHex=1, src=sgpr(sY), comment="2 * dst card"))
+        module.add(SAndB32(dst=sgpr(sT), src0=sgpr(sO), src1=1, comment="o & 1"))
+        module.add(SOrB32(dst=sgpr(sY), src0=sgpr(sY), src1=sgpr(sT), comment="2 * dst card + (o & 1)"))
+        module.add(SXorB32(dst=sgpr(sZ), src0=sgpr(sRank), src1=1, comment="partner = myRank ^ 1"))
+        module.add(SSubU32(dst=sgpr(sT), src0=sgpr(sW), src1=2, comment="W-2"))
+        module.add(SCmpEQU32(src0=sgpr(sO), src1=sgpr(sT), comment="o == W-2?"))
+        module.add(SCSelectB32(dst=sgpr(sO), src0=sgpr(sZ), src1=sgpr(sY), comment="dst = partner if o == W-2"))
+        writer.sgprPool.checkIn(sZ)
+        writer.sgprPool.checkIn(sY)
+    else:
+        module.add(SAddU32(dst=sgpr(sO), src0=sgpr(sO), src1=sgpr(sRank), comment="myRank+o ..."))
+        module.add(SAddU32(dst=sgpr(sO), src0=sgpr(sO), src1=1, comment="... + 1"))
+        module.add(SSubU32(dst=sgpr(sT), src0=sgpr(sO), src1=sgpr(sW)))
+        module.add(SCmpGeU32(src0=sgpr(sO), src1=sgpr(sW)))
+        module.add(SCSelectB32(dst=sgpr(sO), src0=sgpr(sT), src1=sgpr(sO), comment="dst = (myRank+1+o) % W"))
     module.add(SMulI32(dst=sgpr(sT), src0=sgpr(sO), src1=sgpr("FusedTokenTiles"), comment="dst*segBands"))
     module.add(SAddU32(dst=sgpr(sB), src0=sgpr(sB), src1=sgpr(sT), comment="PUSH band"))
     module.add(SMulI32(dst=sgpr(sX), src0=sgpr(sX), src1=sgpr(sR), comment="P = R*(W-1)*segBands"))

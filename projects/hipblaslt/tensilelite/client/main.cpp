@@ -1712,6 +1712,7 @@ int main(int argc, const char* argv[])
                         try
                         {
                             checkFusedA2ASolution(*problem, *solution, *hardware, active.size());
+                            checkFusedRSTwoLevel(*solution, active);
                             checkFusedRotatingSlots(*problem,
                                                     device0->inputArr.size(),
                                                     warmupInvocations,

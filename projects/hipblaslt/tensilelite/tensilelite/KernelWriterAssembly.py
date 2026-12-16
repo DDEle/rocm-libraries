@@ -24013,7 +24013,15 @@ class KernelWriterAssembly(KernelWriter):
               # stores, so the first is the all-SDMA store code.
               directLabel = Label(self.labels.getNameInc("fusedRS_hoist_direct"), "")
               emitFusedRSDirectGate(actLoopModule, self, directLabel.getLabelName())
-              actLoopModule.add(_emit_batch_loop())
+              if kernel["FusedRSTwoLevel"] and ssRecv is not None:
+                # FusedRSTwoLevel: every work-group of the SDMA pass is a merger, staged like the RECV pass.
+                recvEPB, recvBPR, recvBatches, _ = recvBatching
+                actLoopModule.add(_emit_batch_loop(ssRecv, recvEPB, recvBPR, recvBatches, recvBatches,
+                                                   [0] * recvBatches, [0] * recvBatches))
+                ssRecv.resetState()
+                ssRecv.firstBatch = True
+              else:
+                actLoopModule.add(_emit_batch_loop())
               actLoopModule.add(SBranch(labelName=afterLabel.getLabelName(), comment="skip local store"))
               ss.resetState()
               ss.firstBatch = True

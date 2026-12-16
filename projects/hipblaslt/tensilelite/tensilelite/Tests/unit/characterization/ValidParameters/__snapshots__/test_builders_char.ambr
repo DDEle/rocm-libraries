@@ -1318,6 +1318,7 @@
     'ExtraLatencyForLR',
     'ExtraMiLatencyLeft',
     'ForceDisableShadowInit',
+    'FusedRSTwoLevel',
     'GlobalReadPerMfma',
     'GlobalReadVectorWidthA',
     'GlobalReadVectorWidthB',
@@ -1842,6 +1843,14 @@
       'head': list([
         False,
         True,
+      ]),
+      'len': 2,
+      'type': 'list',
+    }),
+    'FusedRSTwoLevel': dict({
+      'head': list([
+        0,
+        1,
       ]),
       'len': 2,
       'type': 'list',

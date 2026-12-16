@@ -633,6 +633,7 @@ defaultBenchmarkCommonParameters = [
     {"UseSubtileImpl": [False]},
     {"StoreCachelineAlign": [True]},
     {"A2ASubRounds": [1]},
+    {"FusedRSTwoLevel": [0]},
     {"A2APeerGroups": [0]},
     {"UseSgprForGRO": [-1]},
     {"UseInstOffsetForGRO": [0]},

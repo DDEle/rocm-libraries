@@ -359,6 +359,11 @@ def _getName(state, requiredParameters: frozenset, splitGSU: bool, ignoreInterna
     else:
       requiredParametersTemp.discard("A2ASubRounds")
 
+    if state.get("FusedRSTwoLevel", 0):
+      requiredParametersTemp.add("FusedRSTwoLevel")
+    else:
+      requiredParametersTemp.discard("FusedRSTwoLevel")
+
     if state.get("A2APeerGroups", 0):
       requiredParametersTemp.add("A2APeerGroups")
     else:

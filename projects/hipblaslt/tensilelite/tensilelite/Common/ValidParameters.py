@@ -592,6 +592,8 @@ validParameters = { # we need to make sure this matches develop
     "StoreCachelineAlign": [False, True],
     # FusedA2A=A2AGemm: K sub-rounds per peer shard, each with its own flag.
     "A2ASubRounds": [1, 2, 4],
+    # FusedA2A=GemmRS: 1 merges the two ranks of a card before the cross-card SDMA (W even, card pairs).
+    "FusedRSTwoLevel": [0, 1],
     # FusedA2A=A2AGemm: cap on the peer groups of a batch; 0 = ceil(count / ceil(count / (W-1))).
     # With ClusterDim[1] > 1, count is the batch's cluster rows.
     "A2APeerGroups": list(range(8)),

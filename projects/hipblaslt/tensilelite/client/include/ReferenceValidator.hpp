@@ -50,11 +50,14 @@ namespace TensileLite
 
         // GemmRS: for every rank d, reduced[d] is golden[d] (rank d's reference D) with d's token
         // segment replaced by bf16(partials[d] + sum over s != d of float(golden[s])), where
-        // partials[d] is rank d's D before rounding, packed M x N.
+        // partials[d] is rank d's D before rounding, packed M x N. twoLevel (FusedRSTwoLevel): the sum
+        // is over s = d^1 and the s of d's parity on the other cards, with the term of such an s being
+        // float(bf16(partials[s] + float(golden[s^1]))).
         void gemmRSReducedReferences(ContractionProblemGemm const&           problem,
                                      std::vector<void const*> const&         golden,
                                      std::vector<std::vector<float>> const&  partials,
-                                     std::vector<std::vector<uint8_t>>&      reduced);
+                                     std::vector<std::vector<uint8_t>>&      reduced,
+                                     bool                                    twoLevel = false);
 
         // Elements of rank's token segment where D (packed, ldd == M) differs from reduced.
         size_t gemmRSOwnSegmentMismatches(ContractionProblemGemm const& problem,
@@ -172,6 +175,8 @@ namespace TensileLite
             std::vector<std::shared_ptr<ProblemInputs>> m_referenceInputs;
             std::vector<std::vector<uint8_t>>           m_referenceRecvs;
             std::vector<std::vector<uint8_t>>           m_gemmRSReduced;
+            // GemmRS: every rank's D before rounding, packed M x N, kept for rebuilding m_gemmRSReduced.
+            std::vector<std::vector<float>>             m_gemmRSPartials;
             std::vector<std::vector<uint8_t>>           m_a2aGemmB;
 
             // Per device: DataInitialization::inputEpoch() the reference result was last computed with.
@@ -228,7 +233,8 @@ namespace TensileLite
 
             bool validateSolution(size_t card, std::shared_ptr<ProblemInputs> inputs);
             void referenceRecvs(ContractionProblemGemm const& problem);
-            void gemmRSReferences(ContractionProblemGemm const& problem);
+            void gemmRSReferences(ContractionProblemGemm const& problem, int twoLevel);
+            int  m_gemmRSReducedTwoLevel = -1;
             std::vector<void const*> goldenDs() const;
             void interleaveA2AGemmReferences(ContractionProblemGemm const& problem);
         };

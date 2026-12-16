@@ -194,7 +194,8 @@ namespace TensileLite
                    gemm != nullptr && gemm->fusedA2A() == FusedA2A::GemmRS)
                 {
                     ScopedTimer timer("cpu_reference_gemm_rs");
-                    gemmRSReferences(*gemm);
+                    m_gemmRSPartials.clear();
+                    gemmRSReferences(*gemm, 0);
                 }
 
                 // The references now match the inputs as of these epochs.
@@ -276,6 +277,12 @@ namespace TensileLite
                     ScopedTimer         timer("cpu_reference_gemm_per_solution_inputs_changed");
                     PerSolutionRefScope perSolutionScope(PerSolutionRefKind::InputsChanged);
                     SolveCPU(deviceProblem(d), m_referenceInputs[d].get(), m_elementsToValidate);
+                }
+                if(gemm->fusedA2A() == FusedA2A::GemmRS
+                   && solution->sizeMapping.fusedRSTwoLevel != m_gemmRSReducedTwoLevel)
+                {
+                    ScopedTimer timer("cpu_reference_gemm_rs_two_level");
+                    gemmRSReferences(*gemm, solution->sizeMapping.fusedRSTwoLevel);
                 }
             }
         }
@@ -475,7 +482,10 @@ namespace TensileLite
                     {
                         auto const& problem
                             = dynamic_cast<ContractionProblemGemm const&>(*m_problem);
-                        void const* ref = m_fusedA2A == FusedA2A::GemmA2A
+                        // FusedRSTwoLevel: the receive slots hold merged and partner tiles, not golden D.
+                        void const* ref = m_fusedA2A == FusedA2A::GemmRS && m_gemmRSReducedTwoLevel == 1
+                                              ? nullptr
+                                          : m_fusedA2A == FusedA2A::GemmA2A
                                                   || m_fusedA2A == FusedA2A::GemmRS
                                               ? m_referenceRecvs[d].data()
                                           : problem.a2aStagingKeep() ? m_a2aGemmB[d].data()
@@ -571,15 +581,15 @@ namespace TensileLite
             }
         }
 
-        void ReferenceValidator::gemmRSReferences(ContractionProblemGemm const& problem)
+        void ReferenceValidator::gemmRSReferences(ContractionProblemGemm const& problem, int twoLevel)
         {
             auto const&  dDesc = problem.d();
             const size_t M     = problem.freeSizeA(0);
             const size_t N     = problem.freeSizeB(0);
             if(m_elementsToValidate > 0 && m_elementsToValidate < dDesc.totalLogicalElements())
                 throw std::runtime_error("GemmRS validation needs every element of D (NumElementsToValidate -1).");
-            std::vector<std::vector<float>> partials;
-            for(size_t d = 0; d < m_referenceInputs.size(); d++)
+            auto& partials = m_gemmRSPartials;
+            for(size_t d = partials.size(); d < m_referenceInputs.size(); d++)
             {
                 auto unrounded = dynamic_cast<ContractionProblemGemm const&>(*deviceProblem(d));
                 for(auto t : {ContractionProblemGemm::TENSOR::C, ContractionProblemGemm::TENSOR::D})
@@ -589,7 +599,8 @@ namespace TensileLite
                 inputs.c = inputs.d = partials.back().data();
                 SolveCPU(&unrounded, &inputs, 0);
             }
-            gemmRSReducedReferences(problem, goldenDs(), partials, m_gemmRSReduced);
+            gemmRSReducedReferences(problem, goldenDs(), partials, m_gemmRSReduced, twoLevel != 0);
+            m_gemmRSReducedTwoLevel = twoLevel;
         }
 
         std::vector<void const*> ReferenceValidator::goldenDs() const
@@ -603,7 +614,8 @@ namespace TensileLite
         void gemmRSReducedReferences(ContractionProblemGemm const&          problem,
                                      std::vector<void const*> const&        golden,
                                      std::vector<std::vector<float>> const& partials,
-                                     std::vector<std::vector<uint8_t>>&     reduced)
+                                     std::vector<std::vector<uint8_t>>&     reduced,
+                                     bool                                   twoLevel)
         {
             auto const&  dDesc    = problem.d();
             const size_t W        = golden.size();
@@ -624,8 +636,17 @@ namespace TensileLite
                         const size_t i   = f * dMStride + t * dNStride;
                         float        sum = partials[d][f + t * M];
                         for(size_t s = 0; s < W; s++)
-                            if(s != d)
+                        {
+                            const size_t x = s ^ d;
+                            if(s == d || (twoLevel && x > 1 && (x & 1)))
+                                continue;
+                            if(twoLevel && x > 1)
+                                sum += static_cast<float>(BFloat16(
+                                    partials[s][f + t * M]
+                                    + static_cast<float>(static_cast<BFloat16 const*>(golden[s ^ 1])[i])));
+                            else
                                 sum += static_cast<float>(static_cast<BFloat16 const*>(golden[s])[i]);
+                        }
                         ref[i] = BFloat16(sum);
                     }
             }

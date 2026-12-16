@@ -214,6 +214,28 @@ namespace TensileLite
                     "[fused-a2a] solutions that need a workspace are not supported.");
         }
 
+        void checkFusedRSTwoLevel(ContractionSolution const&                         solution,
+                                  std::vector<std::shared_ptr<DeviceContext>> const& devices)
+        {
+            if(solution.sizeMapping.fusedRSTwoLevel == 0)
+                return;
+            const size_t world = devices.size();
+            if(world % 2 != 0)
+                throw std::runtime_error(
+                    concatenate("[fused-rs] FusedRSTwoLevel needs an even world; got ", world, "."));
+            for(size_t r = 0; r < world; r++)
+            {
+                const uint32_t pair = (1u << r) | (1u << (r ^ 1));
+                if(devices[r]->directMask != pair)
+                    throw std::runtime_error(concatenate("[fused-rs] FusedRSTwoLevel needs ranks 2c and 2c+1 "
+                                                         "on card c; rank ",
+                                                         r,
+                                                         " has direct mask ",
+                                                         devices[r]->directMask,
+                                                         "."));
+            }
+        }
+
         void resetCommBuffers(ContractionProblem const&                          problem,
                               std::vector<std::shared_ptr<DeviceContext>> const& devices)
         {

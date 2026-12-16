@@ -3219,6 +3219,10 @@ class Solution(collections.abc.Mapping):
           reject(state, printRejectionReason, "FusedA2A=GemmRS requires " + need)
           return
 
+    if state["FusedRSTwoLevel"] != 0 and fusedA2A != "GemmRS":
+      reject(state, printRejectionReason, "FusedRSTwoLevel requires FusedA2A=GemmRS")
+      return
+
     if state["A2ASubRounds"] != 1 and fusedA2A != "A2AGemm":
       reject(state, printRejectionReason, "A2ASubRounds > 1 requires FusedA2A=A2AGemm")
       return

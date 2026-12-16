@@ -103,6 +103,10 @@ namespace TensileLite
         void resetCommBuffers(ContractionProblem const&                          problem,
                               std::vector<std::shared_ptr<DeviceContext>> const& devices);
 
+        // FusedRSTwoLevel solutions: an even world with ranks 2c and 2c+1 on card c.
+        void checkFusedRSTwoLevel(ContractionSolution const&                         solution,
+                                  std::vector<std::shared_ptr<DeviceContext>> const& devices);
+
         // Rotating slots to request for `warmups` warmup launches, `profilerRuns` profiler
         // launches and `syncs` groups of `enqueues` launches: at least 2 for GemmRS at world > 1
         // when two launches can be queued with no host synchronization between them.

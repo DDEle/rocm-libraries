@@ -20,6 +20,7 @@
 # CTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 ################################################################################
 
+import os
 from ..ExecutionPolicy import isPersistent
 from rocisa.code import Label, Module, RegSet, TextBlock
 from rocisa.container import SMEMModifiers, VOP3PModifiers, MUBUFModifiers, GLOBALModifiers, \
@@ -403,6 +404,11 @@ def emitFusedRSRecvWait(module, kw):
                       comment="fused-RS: FusedRSRecvDelta (hi)"))
   module.add(SCmpEQU32(src0=sgpr(rankW + 1), src1=1, comment="fused-RS: W == 1?"))
   module.add(SCBranchSCC1(labelName=endLabel.getLabelName(), comment="fused-RS: W == 1 -> nothing to receive"))
+  if os.environ.get("GEMMRS_EXP") == "nowait":
+    module.add(endLabel)
+    kw.sgprPool.checkIn(tmp)
+    kw.sgprPool.checkIn(flagBase)
+    return rankW, delta
 
   module.add(VReadfirstlaneB32(dst=sgpr(tmp), src=vgpr("Serial"), comment="fused-RS: wave 0 polls"))
   module.add(SCmpEQU32(src0=sgpr(tmp), src1=0, comment="fused-RS: wave 0?"))
@@ -904,7 +910,7 @@ class GlobalWriteBatchWriter:
     assert self._checkAtomicPreconditions()
     module = Module(self.moduleName)
     self._prolog(module)
-    if self.ss.fusedRSRecv:
+    if self.ss.fusedRSRecv and os.environ.get("GEMMRS_EXP") not in ("nowait", "noadd"):
       self._emitFusedRSRecvAdd(module)
     # The bias/SAV drain ordering prevents store-side LDS traffic from racing
     # cross-wave epilogue reads. Multi-DU emits the drain+barrier before

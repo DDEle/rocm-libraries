@@ -4770,9 +4770,9 @@ class GlobalWriteBatchWriter:
     module.add(VReadfirstlaneB32(dst=sgpr(orgS), src=vgpr(addr0.addrDVgpr), comment="fused-RS TDM: byte offset of the wave's rectangle"))
     for i, v in enumerate([1, 0, 0, 0]):
       module.add(SMovB32(dst=sgpr(g0 + i), src=v, comment="fused-RS TDM: group 0"))
-    g1 = [1 << 16, (tileDim0 & 0xffff) << 16, (tileDim0 >> 16) | (tileDim1 & 0xffff) << 16, (tileDim1 >> 16) | tileDim0 << 16,
+    words = [1 << 16, (tileDim0 & 0xffff) << 16, (tileDim0 >> 16) | (tileDim1 & 0xffff) << 16, (tileDim1 >> 16) | tileDim0 << 16,
           tileDim1, None, 0, 0]
-    for i, v in enumerate(g1):
+    for i, v in enumerate(words):
       src = sgpr("StrideD1J") if v is None else hex(v)
       module.add(SMovB32(dst=sgpr(g1 + i), src=src,
                          comment="fused-RS TDM: group 1 (2-byte elements, %u x %u tile, dim 0 stride StrideD1J)" % (tileDim0, tileDim1)))

@@ -4706,7 +4706,7 @@ class GlobalWriteBatchWriter:
     """GEMMRS_EXP tdmrecv: the RECV pass of _emitFusedRSRecvAdd with the batch's rectangle of receive slot src
     (16 * gwvw rows by 2 * nElements columns per wave) moved to LDS by one tensor_load_to_lds per source,
     issued one source ahead into the wave's other LDS slot, and read back with ds_load_b128. The descriptor
-    is built in tdmAGroup0..3."""
+    is two-dimensional (groups 0 and 1)."""
     kw = self.parentWriter
     kernel = self.kernel
     rankW, delta = kw.states.fusedRSRecvSgprs
@@ -4728,6 +4728,8 @@ class GlobalWriteBatchWriter:
     orgS = kw.sgprPool.checkOut(1, tag="fusedRS_recvOrigin", preventOverflow=False)
     offSgpr = kw.sgprPool.checkOutAligned(2, 2, tag="fusedRS_recvOff", preventOverflow=False)
     srdSgpr = kw.sgprPool.checkOutAligned(4, 4, tag="fusedRS_recvSrd", preventOverflow=False)
+    g0 = kw.sgprPool.checkOutAligned(4, 4, tag="fusedRS_recvTdmGroup0", preventOverflow=False)
+    g1 = kw.sgprPool.checkOutAligned(8, 4, tag="fusedRS_recvTdmGroup1", preventOverflow=False)
     laneV = kw.vgprPool.checkOut(1, tag="fusedRS_recvLaneLds")
     addrV = kw.vgprPool.checkOut(1, tag="fusedRS_recvLdsAddr")
     loopLabel = Label(kw.labels.getNameInc("fusedRS_recv_src"), "")
@@ -4744,15 +4746,15 @@ class GlobalWriteBatchWriter:
       module.add(SAddCU32(dst=sgpr(srdSgpr + 1), src0=sgpr("SrdD+1"), src1=sgpr(offSgpr + 1), comment="fused-RS: slot SRD (hi)"))
       if addr0.rowInc:
         module.add(addr0.incrementToNextRow(kernel, "D", self.ss, self.tmpS01, dst=srdSgpr))
-      module.add(SAddU32(dst=sgpr("tdmAGroup0+2"), src0=sgpr(srdSgpr), src1=sgpr(orgS), comment="fused-RS TDM: global_addr (lo)"))
-      module.add(SAddCU32(dst=sgpr("tdmAGroup0+3"), src0=sgpr(srdSgpr + 1), src1=0, comment="fused-RS TDM: global_addr (hi)"))
-      module.add(SAndB32(dst=sgpr("tdmAGroup0+3"), src0=sgpr("tdmAGroup0+3"), src1=hex(0x1ffffff), comment="fused-RS TDM: 57-bit address"))
-      module.add(SOrB32(dst=sgpr("tdmAGroup0+3"), src0=sgpr("tdmAGroup0+3"), src1=hex(0x80000000), comment="fused-RS TDM: type = image"))
+      module.add(SAddU32(dst=sgpr(g0 + 2), src0=sgpr(srdSgpr), src1=sgpr(orgS), comment="fused-RS TDM: global_addr (lo)"))
+      module.add(SAddCU32(dst=sgpr(g0 + 3), src0=sgpr(srdSgpr + 1), src1=0, comment="fused-RS TDM: global_addr (hi)"))
+      module.add(SAndB32(dst=sgpr(g0 + 3), src0=sgpr(g0 + 3), src1=hex(0x1ffffff), comment="fused-RS TDM: 57-bit address"))
+      module.add(SOrB32(dst=sgpr(g0 + 3), src0=sgpr(g0 + 3), src1=hex(0x80000000), comment="fused-RS TDM: type = image"))
       if slotXor:
-        module.add(SXorB32(dst=sgpr("tdmAGroup0+1"), src0=sgpr(ldsS), src1=hex(slotBytes), comment="fused-RS TDM: lds_addr = the other slot"))
+        module.add(SXorB32(dst=sgpr(g0 + 1), src0=sgpr(ldsS), src1=hex(slotBytes), comment="fused-RS TDM: lds_addr = the other slot"))
       else:
-        module.add(SMovB32(dst=sgpr("tdmAGroup0+1"), src=sgpr(ldsS), comment="fused-RS TDM: lds_addr = this slot"))
-      module.add(TensorLoadToLds(sgpr("tdmAGroup0", 4), sgpr("tdmAGroup1", 8), sgpr("tdmAGroup2", 4), sgpr("tdmAGroup3", 4),
+        module.add(SMovB32(dst=sgpr(g0 + 1), src=sgpr(ldsS), comment="fused-RS TDM: lds_addr = this slot"))
+      module.add(TensorLoadToLds(sgpr(g0, 4), sgpr(g1, 8), None, None,
                                  comment="fused-RS RECV: slot src -> LDS"))
 
     module.addComment1("fused-RS RECV (TDM): add the other sources' receive slots")
@@ -4767,16 +4769,13 @@ class GlobalWriteBatchWriter:
     module.add(SMulI32(dst=sgpr(ldsS), src0=sgpr(ldsS), src1=hex(2 * slotBytes), comment="fused-RS TDM: the wave's slot 0"))
     module.add(VReadfirstlaneB32(dst=sgpr(orgS), src=vgpr(addr0.addrDVgpr), comment="fused-RS TDM: byte offset of the wave's rectangle"))
     for i, v in enumerate([1, 0, 0, 0]):
-      module.add(SMovB32(dst=sgpr("tdmAGroup0+%u" % i), src=v, comment="fused-RS TDM: group 0"))
+      module.add(SMovB32(dst=sgpr(g0 + i), src=v, comment="fused-RS TDM: group 0"))
     g1 = [1 << 16, (tileDim0 & 0xffff) << 16, (tileDim0 >> 16) | (tileDim1 & 0xffff) << 16, (tileDim1 >> 16) | tileDim0 << 16,
           tileDim1, None, 0, 0]
     for i, v in enumerate(g1):
       src = sgpr("StrideD1J") if v is None else hex(v)
-      module.add(SMovB32(dst=sgpr("tdmAGroup1+%u" % i), src=src,
+      module.add(SMovB32(dst=sgpr(g1 + i), src=src,
                          comment="fused-RS TDM: group 1 (2-byte elements, %u x %u tile, dim 0 stride StrideD1J)" % (tileDim0, tileDim1)))
-    for g in (2, 3):
-      for i in range(4):
-        module.add(SMovB32(dst=sgpr("tdmAGroup%u+%u" % (g, i)), src=0, comment="fused-RS TDM: group %u" % g))
 
     module.add(SCmpEQU32(src0=sgpr(rankW), src1=0, comment="fused-RS: myRank == 0?"))
     module.add(SCSelectB32(dst=sgpr(curS), src0=1, src1=0, comment="fused-RS: src = first other source"))
@@ -4816,7 +4815,7 @@ class GlobalWriteBatchWriter:
     module.add(endLabel)
     kw.vgprPool.checkIn(addrV)
     kw.vgprPool.checkIn(laneV)
-    for r in (srdSgpr, offSgpr, orgS, ldsS, nxtS, curS):
+    for r in (g1, g0, srdSgpr, offSgpr, orgS, ldsS, nxtS, curS):
       kw.sgprPool.checkIn(r)
 
   def _emitFusedRSHandshake(self, module: Module):

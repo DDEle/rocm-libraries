@@ -44,6 +44,8 @@ from rocisa.instruction import BufferAtomicAddF32, BufferAtomicCmpswapB32, \
   VFmaF32, VFmaF64, VFmaPKF32, VFmaMixF32, VAndB32, VLShiftLeftB32, VPermlane16SwapB32, VPermlane32SwapB32, \
   VLShiftRightB32, VMacF32, VSubU32, VMadMixF32, VMaxF32, VMovB32, VMovB64, VMulF32, VMulF64, \
   VMulLOU32, VMulPKF16, VMulPKF32, VPackF16toB32, VReadfirstlaneB32, VRndneF32, VCvtBF16toFP32
+from rocisa.instruction import DSLoadB128, SWaitTensorcnt, SXorB32, TensorLoadToLds, VOrB32
+from rocisa.container import DSModifiers
 from rocisa.functions import scalarUInt32DivideAndRemainder, vectorStaticMultiply
 
 from ..Common import DataDirection, SemanticVersion, isSubtileMultiDU, \
@@ -916,7 +918,10 @@ class GlobalWriteBatchWriter:
     module = Module(self.moduleName)
     self._prolog(module)
     if self.ss.fusedRSRecv and not (gemmrsExp("nowait") or gemmrsExp("noadd")):
-      self._emitFusedRSRecvAdd(module)
+      if gemmrsExp("tdmrecv"):
+        self._emitFusedRSRecvAddTdm(module)
+      else:
+        self._emitFusedRSRecvAdd(module)
     # The bias/SAV drain ordering prevents store-side LDS traffic from racing
     # cross-wave epilogue reads. Multi-DU emits the drain+barrier before
     # _emitAdd; non-multi-DU emits _emitAdd first.
@@ -4690,6 +4695,126 @@ class GlobalWriteBatchWriter:
     kw.sgprPool.checkIn(srdSgpr)
     kw.sgprPool.checkIn(offSgpr)
     kw.sgprPool.checkIn(srcSgpr)
+
+  def _emitFusedRSRecvAddTdm(self, module: Module):
+    """GEMMRS_EXP tdmrecv: the RECV pass of _emitFusedRSRecvAdd with the batch's rectangle of receive slot src
+    (16 * gwvw rows by 2 * nElements columns per wave) moved to LDS by one tensor_load_to_lds per source,
+    issued one source ahead into the wave's other LDS slot, and read back with ds_load_b128. The descriptor
+    is built in tdmAGroup0..3."""
+    kw = self.parentWriter
+    kernel = self.kernel
+    rankW, delta = kw.states.fusedRSRecvSgprs
+    nElements = len(self.batchElements)
+    bpe = kernel["ProblemType"]["DestDataType"].numBytes()
+    addr0 = self.ss.elementAddr[0]
+    lanesPerGroup = kernel["WavefrontSize"] // 2
+    tileDim0 = lanesPerGroup * self.gwvw
+    tileDim1 = 2 * nElements
+    slotBytes = tileDim0 * tileDim1 * bpe
+    assert not isPersistent(kernel) and self.ss.optSrdIncForRow and bpe * self.gwvw == 16
+    assert slotBytes & (slotBytes - 1) == 0 and tileDim0 * bpe * nElements < 65536
+    assert kernel["NumThreads"] // kernel["WavefrontSize"] * 2 * slotBytes <= kernel["LdsNumBytes"]
+    for e in range(nElements):
+      a = self.ss.elementAddr[e]
+      assert a.addrDVgpr == addr0.addrDVgpr and a.globalOffset == 0 and (e == 0 or a.rowInc == 1), \
+        "tdmrecv: batch element %u is not the next column of element 0" % e
+
+    curS = kw.sgprPool.checkOut(1, tag="fusedRS_recvSrc", preventOverflow=False)
+    nxtS = kw.sgprPool.checkOut(1, tag="fusedRS_recvNext", preventOverflow=False)
+    ldsS = kw.sgprPool.checkOut(1, tag="fusedRS_recvLds", preventOverflow=False)
+    orgS = kw.sgprPool.checkOut(1, tag="fusedRS_recvOrigin", preventOverflow=False)
+    offSgpr = kw.sgprPool.checkOutAligned(2, 2, tag="fusedRS_recvOff", preventOverflow=False)
+    srdSgpr = kw.sgprPool.checkOutAligned(4, 4, tag="fusedRS_recvSrd", preventOverflow=False)
+    laneV = kw.vgprPool.checkOut(1, tag="fusedRS_recvLaneLds")
+    addrV = kw.vgprPool.checkOut(1, tag="fusedRS_recvLdsAddr")
+    loopLabel = Label(kw.labels.getNameInc("fusedRS_recv_src"), "")
+    lastLabel = Label(kw.labels.getNameInc("fusedRS_recv_last"), "")
+    readLabel = Label(kw.labels.getNameInc("fusedRS_recv_read"), "")
+    endLabel = Label(kw.labels.getNameInc("fusedRS_recv_next"), "")
+
+    def issue(srcS, slotXor):
+      fusedRSSlotBytes(module, offSgpr, srcS, "src")
+      module.add(SAddU32(dst=sgpr(offSgpr), src0=sgpr(offSgpr), src1=sgpr(delta), comment="fused-RS: + FusedRSRecvDelta (lo)"))
+      module.add(SAddCU32(dst=sgpr(offSgpr + 1), src0=sgpr(offSgpr + 1), src1=sgpr(delta + 1),
+                          comment="fused-RS: + FusedRSRecvDelta (hi)"))
+      module.add(SAddU32(dst=sgpr(srdSgpr), src0=sgpr("SrdD+0"), src1=sgpr(offSgpr), comment="fused-RS: slot SRD (lo)"))
+      module.add(SAddCU32(dst=sgpr(srdSgpr + 1), src0=sgpr("SrdD+1"), src1=sgpr(offSgpr + 1), comment="fused-RS: slot SRD (hi)"))
+      if addr0.rowInc:
+        module.add(addr0.incrementToNextRow(kernel, "D", self.ss, self.tmpS01, dst=srdSgpr))
+      module.add(SAddU32(dst=sgpr("tdmAGroup0+2"), src0=sgpr(srdSgpr), src1=sgpr(orgS), comment="fused-RS TDM: global_addr (lo)"))
+      module.add(SAddCU32(dst=sgpr("tdmAGroup0+3"), src0=sgpr(srdSgpr + 1), src1=0, comment="fused-RS TDM: global_addr (hi)"))
+      module.add(SAndB32(dst=sgpr("tdmAGroup0+3"), src0=sgpr("tdmAGroup0+3"), src1=hex(0x1ffffff), comment="fused-RS TDM: 57-bit address"))
+      module.add(SOrB32(dst=sgpr("tdmAGroup0+3"), src0=sgpr("tdmAGroup0+3"), src1=hex(0x80000000), comment="fused-RS TDM: type = image"))
+      if slotXor:
+        module.add(SXorB32(dst=sgpr("tdmAGroup0+1"), src0=sgpr(ldsS), src1=hex(slotBytes), comment="fused-RS TDM: lds_addr = the other slot"))
+      else:
+        module.add(SMovB32(dst=sgpr("tdmAGroup0+1"), src=sgpr(ldsS), comment="fused-RS TDM: lds_addr = this slot"))
+      module.add(TensorLoadToLds(sgpr("tdmAGroup0", 4), sgpr("tdmAGroup1", 8), sgpr("tdmAGroup2", 4), sgpr("tdmAGroup3", 4),
+                                 comment="fused-RS RECV: slot src -> LDS"))
+
+    module.addComment1("fused-RS RECV (TDM): add the other sources' receive slots")
+    module.add(VAndB32(dst=vgpr(laneV), src0=lanesPerGroup - 1, src1=vgpr("Serial"), comment="fused-RS TDM: lane in group"))
+    module.add(VLShiftLeftB32(dst=vgpr(laneV), shiftHex=int(log2(bpe * self.gwvw)), src=vgpr(laneV), comment="fused-RS TDM: * row bytes per lane"))
+    module.add(VAndB32(dst=vgpr(addrV), src0=lanesPerGroup, src1=vgpr("Serial"), comment="fused-RS TDM: lane group"))
+    module.add(VMulLOU32(dst=vgpr(addrV), src0=hex(nElements * tileDim0 * bpe // lanesPerGroup), src1=vgpr(addrV),
+                         comment="fused-RS TDM: group 1 starts %u columns in" % nElements))
+    module.add(VOrB32(dst=vgpr(laneV), src0=vgpr(laneV), src1=vgpr(addrV), comment="fused-RS TDM: lane's LDS offset in a slot"))
+    module.add(VReadfirstlaneB32(dst=sgpr(ldsS), src=vgpr("Serial"), comment="fused-RS TDM: first thread of the wave"))
+    module.add(SLShiftRightB32(dst=sgpr(ldsS), src=sgpr(ldsS), shiftHex=int(log2(kernel["WavefrontSize"])), comment="fused-RS TDM: wave"))
+    module.add(SMulI32(dst=sgpr(ldsS), src0=sgpr(ldsS), src1=hex(2 * slotBytes), comment="fused-RS TDM: the wave's slot 0"))
+    module.add(VReadfirstlaneB32(dst=sgpr(orgS), src=vgpr(addr0.addrDVgpr), comment="fused-RS TDM: byte offset of the wave's rectangle"))
+    for i, v in enumerate([1, 0, 0, 0]):
+      module.add(SMovB32(dst=sgpr("tdmAGroup0+%u" % i), src=v, comment="fused-RS TDM: group 0"))
+    g1 = [1 << 16, (tileDim0 & 0xffff) << 16, (tileDim0 >> 16) | (tileDim1 & 0xffff) << 16, (tileDim1 >> 16) | tileDim0 << 16,
+          tileDim1, None, 0, 0]
+    for i, v in enumerate(g1):
+      src = sgpr("StrideD1J") if v is None else hex(v)
+      module.add(SMovB32(dst=sgpr("tdmAGroup1+%u" % i), src=src,
+                         comment="fused-RS TDM: group 1 (2-byte elements, %u x %u tile, dim 0 stride StrideD1J)" % (tileDim0, tileDim1)))
+    for g in (2, 3):
+      for i in range(4):
+        module.add(SMovB32(dst=sgpr("tdmAGroup%u+%u" % (g, i)), src=0, comment="fused-RS TDM: group %u" % g))
+
+    module.add(SCmpEQU32(src0=sgpr(rankW), src1=0, comment="fused-RS: myRank == 0?"))
+    module.add(SCSelectB32(dst=sgpr(curS), src0=1, src1=0, comment="fused-RS: src = first other source"))
+    module.add(SCmpLtU32(src0=sgpr(curS), src1=sgpr(rankW + 1), comment="fused-RS: src < W?"))
+    module.add(SCBranchSCC0(labelName=endLabel.getLabelName(), comment="fused-RS: no other source"))
+    issue(curS, False)
+    module.add(loopLabel)
+    module.add(SAddU32(dst=sgpr(nxtS), src0=sgpr(curS), src1=1, comment="fused-RS: next src"))
+    module.add(SCmpEQU32(src0=sgpr(nxtS), src1=sgpr(rankW), comment="fused-RS: next src == myRank?"))
+    module.add(SAddCU32(dst=sgpr(nxtS), src0=sgpr(nxtS), src1=0, comment="fused-RS: skip the own slot"))
+    module.add(SCmpLtU32(src0=sgpr(nxtS), src1=sgpr(rankW + 1), comment="fused-RS: next src < W?"))
+    module.add(SCBranchSCC0(labelName=lastLabel.getLabelName(), comment="fused-RS: last source"))
+    issue(nxtS, True)
+    module.add(SWaitTensorcnt(tensorcnt=1, comment="fused-RS: slot src in LDS"))
+    module.add(SBranch(labelName=readLabel.getLabelName(), comment=""))
+    module.add(lastLabel)
+    module.add(SWaitTensorcnt(tensorcnt=0, comment="fused-RS: slot src in LDS"))
+    module.add(readLabel)
+    module.add(VAddU32(dst=vgpr(addrV), src0=sgpr(ldsS), src1=vgpr(laneV), comment="fused-RS: lane's address in this slot"))
+    for elementIdx in range(nElements):
+      module.add(DSLoadB128(dst=vgpr(self.ss.elementDataRecv[elementIdx], 4), src=vgpr(addrV),
+                            ds=DSModifiers(offset=elementIdx * tileDim0 * bpe), comment="fused-RS RECV: load slot src from LDS"))
+    for elementIdx in range(nElements):
+      module.add(SWaitCnt(dscnt=nElements - 1 - elementIdx, comment="fused-RS: element %u of slot src" % elementIdx))
+      if gemmrsExp("loadonly"):
+        continue
+      for vi in range(self.gwvw):
+        sumIdx = self.ss.elementSumIdx[elementIdx] + vi - kw.states.c.startVgprValu
+        module.add(VCvtBF16toFP32(dst=vgpr(self.tmpVgpr), src=vgpr(self.ss.elementDataRecv[elementIdx] + vi // 2),
+                                  vgprMask=None, vi=vi))
+        module.add(VAddF32(dst=vgpr("ValuC+%u" % sumIdx), src0=vgpr(self.tmpVgpr), src1=vgpr("ValuC+%u" % sumIdx),
+                           comment="fused-RS: += slot src"))
+    module.add(SXorB32(dst=sgpr(ldsS), src0=sgpr(ldsS), src1=hex(slotBytes), comment="fused-RS: the other slot"))
+    module.add(SMovB32(dst=sgpr(curS), src=sgpr(nxtS), comment="fused-RS: src = next src"))
+    module.add(SCmpLtU32(src0=sgpr(curS), src1=sgpr(rankW + 1), comment="fused-RS: src < W?"))
+    module.add(SCBranchSCC1(labelName=loopLabel.getLabelName(), comment="fused-RS: next source"))
+    module.add(endLabel)
+    kw.vgprPool.checkIn(addrV)
+    kw.vgprPool.checkIn(laneV)
+    for r in (srdSgpr, offSgpr, orgS, ldsS, nxtS, curS):
+      kw.sgprPool.checkIn(r)
 
   def _emitFusedRSHandshake(self, module: Module):
     """Emit the FusedA2A=GemmRS handshake of the store pass being emitted.

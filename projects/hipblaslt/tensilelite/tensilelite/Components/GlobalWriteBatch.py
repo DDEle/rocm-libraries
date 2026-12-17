@@ -918,7 +918,7 @@ class GlobalWriteBatchWriter:
     module = Module(self.moduleName)
     self._prolog(module)
     if self.ss.fusedRSRecv and not (gemmrsExp("nowait") or gemmrsExp("noadd")):
-      if gemmrsExp("tdmrecv"):
+      if gemmrsExp("tdmrecv") and self._fusedRSRecvTdmFits():
         self._emitFusedRSRecvAddTdm(module)
       else:
         self._emitFusedRSRecvAdd(module)
@@ -4696,6 +4696,12 @@ class GlobalWriteBatchWriter:
     kw.sgprPool.checkIn(offSgpr)
     kw.sgprPool.checkIn(srcSgpr)
 
+  def _fusedRSRecvTdmFits(self):
+    """True when the batch is one run of consecutive columns behind a single address VGPR."""
+    addrs = self.ss.elementAddr[:len(self.batchElements)]
+    return all(a.addrDVgpr == addrs[0].addrDVgpr and a.globalOffset == 0 and (e == 0 or a.rowInc == 1)
+               for e, a in enumerate(addrs))
+
   def _emitFusedRSRecvAddTdm(self, module: Module):
     """GEMMRS_EXP tdmrecv: the RECV pass of _emitFusedRSRecvAdd with the batch's rectangle of receive slot src
     (16 * gwvw rows by 2 * nElements columns per wave) moved to LDS by one tensor_load_to_lds per source,
@@ -4714,10 +4720,7 @@ class GlobalWriteBatchWriter:
     assert not isPersistent(kernel) and self.ss.optSrdIncForRow and bpe * self.gwvw == 16
     assert slotBytes & (slotBytes - 1) == 0 and tileDim0 * bpe * nElements < 65536
     assert kernel["NumThreads"] // kernel["WavefrontSize"] * 2 * slotBytes <= kernel["LdsNumBytes"]
-    for e in range(nElements):
-      a = self.ss.elementAddr[e]
-      assert a.addrDVgpr == addr0.addrDVgpr and a.globalOffset == 0 and (e == 0 or a.rowInc == 1), \
-        "tdmrecv: batch element %u is not the next column of element 0" % e
+    assert self._fusedRSRecvTdmFits()
 
     curS = kw.sgprPool.checkOut(1, tag="fusedRS_recvSrc", preventOverflow=False)
     nxtS = kw.sgprPool.checkOut(1, tag="fusedRS_recvNext", preventOverflow=False)

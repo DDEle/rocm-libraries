@@ -3699,7 +3699,7 @@ class GlobalWriteBatchWriter:
       module.add(SMulI32(dst=sgpr(outSliceS), src0=sgpr(mS), src1=sgpr(outRectYS),
                          comment="fused-RS COPY: slice = M * rect_y"))
     else:
-      copyRows = 1 if gemmrsExp("tinycopy") else bandRows
+      copyRows = 1 if gemmrsExp("tinycopy") or gemmrsExp("xtiny") else bandRows
       module.add(SMulI32(dst=sgpr(outSliceS), src0=sgpr(mS), src1=copyRows,
                          comment="fused-RS COPY: slice = M * %u" % copyRows))
       module.add(SMovB32(dst=sgpr(outRectYS), src=copyRows, comment="fused-RS COPY: rect_y = %u" % copyRows))
@@ -4279,6 +4279,8 @@ class GlobalWriteBatchWriter:
     for k, (addrCalc, sumIdx, elementIdx) in enumerate(recs):
       if k + 1 < len(recs) and setups[k + 1] is not None:
         cold.add(setups[k + 1])
+      if gemmrsExp("nodirect"):
+        continue
       cold.add(kw.addStore(self.kernel, self.ss, 'D', addrCalc, sumIdx, self.tmpS01, self.edge, elementIdx,
                            self.batchIdx, comment="store recv", recv=(addrs[k], addrCalc.coordOffset0 * bpe)))
     if not direct.inline:
@@ -4665,11 +4667,16 @@ class GlobalWriteBatchWriter:
       addrCalc = self.ss.elementAddr[elementIdx]
       if self.ss.optSrdIncForRow and addrCalc.rowInc:
         module.add(addrCalc.incrementToNextRow(self.kernel, "D", self.ss, self.tmpS01, dst=srdSgpr))
+      if gemmrsExp("aluonly"):
+        continue
       module.add(kw.chooseGlobalRead(True, bps, self.ss.elementDataRecv[elementIdx],
                                      vgpr(addrCalc.addrDVgpr), sgpr(srdSgpr, 4), soffset=0,
                                      offset=addrCalc.globalOffset, comment="fused-RS RECV: load slot src"))
     for elementIdx in range(nElements):
-      module.add(SWaitCnt(vlcnt=nElements - 1 - elementIdx, comment="fused-RS: element %u of slot src" % elementIdx))
+      if not gemmrsExp("aluonly"):
+        module.add(SWaitCnt(vlcnt=nElements - 1 - elementIdx, comment="fused-RS: element %u of slot src" % elementIdx))
+      if gemmrsExp("loadonly"):
+        continue
       for vi in range(self.gwvw):
         sumIdx = self.ss.elementSumIdx[elementIdx] + vi - kw.states.c.startVgprValu
         module.add(VCvtBF16toFP32(dst=vgpr(self.tmpVgpr), src=vgpr(self.ss.elementDataRecv[elementIdx] + vi // 2),

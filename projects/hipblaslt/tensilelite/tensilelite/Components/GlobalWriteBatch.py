@@ -4705,7 +4705,7 @@ class GlobalWriteBatchWriter:
     kernel = self.kernel
     rankW, delta = kw.states.fusedRSRecvSgprs
     nElements = len(self.batchElements)
-    bpe = kernel["ProblemType"]["DestDataType"].numBytes()
+    bpe = int(kernel["ProblemType"]["DestDataType"].numBytes())
     addr0 = self.ss.elementAddr[0]
     lanesPerGroup = kernel["WavefrontSize"] // 2
     tileDim0 = lanesPerGroup * self.gwvw

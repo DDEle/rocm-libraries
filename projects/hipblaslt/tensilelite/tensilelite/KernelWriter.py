@@ -11193,6 +11193,10 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
       self.defineSgpr("FusedTokenTiles", 1)
       # Source rank of this WG's B segment, -1 when it is this rank's own.
       self.defineSgpr("FusedAGSrc", 1)
+      # Bit o: this rank has a queue to peer (myRank+1+o) % W.
+      self.defineSgpr("FusedAGQueued", 1)
+      # Queues a band is split over = arrival bits per band.
+      self.defineSgpr("FusedAGShares", 1)
 
     # Calculate numSgpr preload
     self.states.preloadGuard = []

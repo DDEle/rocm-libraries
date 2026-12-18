@@ -415,14 +415,19 @@ def emitFusedRSRecvWait(module, kw):
   return rankW, delta
 
 def emitFusedAGBandWait(module, kw, flagBase, tmp):
-  """Wave 0 waits for the arrival bit of this work-group's band in the word at SGPR pair flagBase, then all
-  waves barrier. tmp is a 2-aligned SGPR pair."""
+  """Wave 0 waits for the FusedAGShares arrival bits of this work-group's band in the word at SGPR pair
+  flagBase, then all waves barrier. tmp is a 2-aligned SGPR pair."""
   assert kw.states.kernel["WavefrontSize"] == 32, "FusedA2A=AGGemm needs wave32"
   labels = tuple(Label(kw.labels.getNameInc("fusedAG_wait_" + name), "") for name in ("poll", "arrived", "sync"))
 
   def prepare(m):
     m.add(SMovB32(dst=EXEC(), src=1, comment="fused-AG: lane 0 polls"))
-    fusedRSBandBit(m, tmp, fusedRSBand(m, tmp + 1, kw.states.kernel["ClusterDim"][1]), "FusedAGSrc")
+    band = fusedRSBand(m, tmp + 1, kw.states.kernel["ClusterDim"][1])
+    m.add(SMulI32(dst=sgpr(tmp), src0=sgpr("FusedAGSrc"), src1=sgpr("FusedTokenTiles"),
+                  comment="fused-AG: source's first band = source * segBands"))
+    m.add(SSubU32(dst=sgpr(tmp), src0=sgpr(band), src1=sgpr(tmp), comment="fused-AG: band in the segment"))
+    m.add(SMulI32(dst=sgpr(tmp), src0=sgpr(tmp), src1=sgpr("FusedAGShares"), comment="fused-AG: band's first bit"))
+    m.add(SBfmB32(dst=sgpr(tmp), src0=sgpr("FusedAGShares"), src1=sgpr(tmp), comment="fused-AG: band's share bits"))
     return tmp
   fusedRSWaitBand(module, kw, flagBase, tmp, prepare, labels, "fused-AG SDMA handshake sync: band arrived")
 

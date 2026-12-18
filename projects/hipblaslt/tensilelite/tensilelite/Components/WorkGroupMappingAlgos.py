@@ -1783,6 +1783,9 @@ def FusedRSWgRemap(writer, kernel):
                                "fused-RS: tile from the dispatch index, PUSH units before RECV units",
                                _fusedRSSelectUnit)
 
+# Bits of an AGGemm arrival word.
+AG_ARRIVAL_BITS = 32
+
 def _fusedAGQueuedSources(module, writer, r, dst):
     """dst = the remote sources this rank has a queue to: bit o set iff peer (myRank+1+o) % W has
     a queueBuf, o < W-1. Uses r.u and r.x."""
@@ -1821,7 +1824,7 @@ def _fusedAGSelectUnit(module, r):
     sRank, sW, sU, sQ, sB, sO, sX, sT = r.rank, r.W, r.u, r.q, r.b, r.o, r.x, r.t
     segBands = sgpr("FusedTokenTiles")
     pool = r.writer.sgprPool
-    sQueued = pool.checkOut(1, tag="fusedAGWgRemap_queued", preventOverflow=False)
+    sQueued = "FusedAGQueued"
     sDirect = pool.checkOut(1, tag="fusedAGWgRemap_direct", preventOverflow=False)
     sCount  = pool.checkOut(1, tag="fusedAGWgRemap_directCount", preventOverflow=False)
     _fusedAGQueuedSources(module, r.writer, r, sQueued)
@@ -1830,6 +1833,14 @@ def _fusedAGSelectUnit(module, r):
     for o in range(FUSED_A2A_MAX_RANKS - 1):
         module.add(SBitcmp1B32(src0=sgpr(sDirect), src1=o))
         module.add(SAddCU32(dst=sgpr(sCount), src0=sgpr(sCount), src1=0, comment="count += bit %u" % o))
+    module.add(SSubU32(dst=sgpr(sX), src0=sgpr(sW), src1=1, comment="W-1"))
+    module.add(SSubU32(dst=sgpr(sX), src0=sgpr(sX), src1=sgpr(sCount), comment="queued sources: count"))
+    module.add(SCmpGtU32(src0=segBands, src1=AG_ARRIVAL_BITS // 3, comment="segBands * 3 > %u?" % AG_ARRIVAL_BITS))
+    module.add(SCSelectB32(dst=sgpr(sT), src0=2, src1=3))
+    module.add(SCmpGtU32(src0=segBands, src1=AG_ARRIVAL_BITS // 2, comment="segBands * 2 > %u?" % AG_ARRIVAL_BITS))
+    module.add(SCSelectB32(dst=sgpr(sT), src0=1, src1=sgpr(sT), comment="min(3, %u // segBands)" % AG_ARRIVAL_BITS))
+    module.add(SMinU32(dst=sgpr("FusedAGShares"), src0=sgpr(sX), src1=sgpr(sT),
+                       comment="FusedAGShares = queues a band is split over"))
 
     module.add(SMaxU32(dst=sgpr(sT), src0=sgpr(sQ), src1=segBands, comment="max(q, segBands)"))
     module.add(SSubU32(dst=sgpr(sT), src0=sgpr(sT), src1=segBands, comment="q' = remote unit index"))
@@ -1845,7 +1856,7 @@ def _fusedAGSelectUnit(module, r):
         module.add(SCmpGtU32(src0=sgpr(sT), src1=k, comment="n > %u?" % k))
         module.add(SCSelectB32(dst=sgpr(sU), src0=sgpr(sX), src1=sgpr(sU)))
     module.add(SFf1B32(dst=sgpr(sO), src=sgpr(sU), comment="o = n-th source of the set"))
-    for s in (sCount, sDirect, sQueued):
+    for s in (sCount, sDirect):
         pool.checkIn(s)
 
     module.add(SAddU32(dst=sgpr(sO), src0=sgpr(sO), src1=sgpr(sRank), comment="myRank+o ..."))
@@ -1875,7 +1886,8 @@ def FusedAGWgRemap(writer, kernel):
                         src = (myRank+1+o) % W,  band = src*segBands + b
         WorkGroup0 = m*Cs + peer x,  WorkGroup1 = band*Ck + peer y,  FusedAGSrc = src
 
-    Latches FusedCounterPtr, FusedTokenTiles = segBands and FusedNShard = N/W as GemmRS does.
+    Latches FusedCounterPtr, FusedTokenTiles = segBands and FusedNShard = N/W as GemmRS does, and
+    FusedAGQueued = the o with a queueBuf, FusedAGShares = min(3, 32 // segBands, queued sources).
     """
     return _fusedDispatchRemap(writer, kernel, "FusedAGWgRemap", "fusedAGWgRemap",
                                "fused-AG: tile from the dispatch index, own units before the remote sources",

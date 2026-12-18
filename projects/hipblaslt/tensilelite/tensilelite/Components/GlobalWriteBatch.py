@@ -45,6 +45,8 @@ from rocisa.instruction import BufferAtomicAddF32, BufferAtomicCmpswapB32, \
   VLShiftRightB32, VMacF32, VSubU32, VMadMixF32, VMaxF32, VMovB32, VMovB64, VMulF32, VMulF64, \
   VMulLOU32, VMulPKF16, VMulPKF32, VPackF16toB32, VReadfirstlaneB32, VRndneF32, VCvtBF16toFP32
 from rocisa.instruction import DSLoadB128, SWaitTensorcnt, SXorB32, TensorLoadToLds, VOrB32
+from rocisa.instruction import MFMAInstruction, VWritelaneB32
+from rocisa.enum import InstType
 from rocisa.container import DSModifiers
 from rocisa.functions import scalarUInt32DivideAndRemainder, vectorStaticMultiply
 
@@ -4776,6 +4778,7 @@ class GlobalWriteBatchWriter:
       src = sgpr("StrideD1J") if v is None else hex(v)
       module.add(SMovB32(dst=sgpr(g1 + i), src=src,
                          comment="fused-RS TDM: group 1 (2-byte elements, %u x %u tile, dim 0 stride StrideD1J)" % (tileDim0, tileDim1)))
+    wmma = self._emitFusedRSWmmaSetup(module) if gemmrsExp("wmmaadd") and not self.edge else None
 
     module.add(SCmpEQU32(src0=sgpr(rankW), src1=0, comment="fused-RS: myRank == 0?"))
     module.add(SCSelectB32(dst=sgpr(curS), src0=1, src1=0, comment="fused-RS: src = first other source"))
@@ -4802,6 +4805,9 @@ class GlobalWriteBatchWriter:
       module.add(SWaitCnt(dscnt=nElements - 1 - elementIdx, comment="fused-RS: element %u of slot src" % elementIdx))
       if gemmrsExp("loadonly"):
         continue
+      if wmma:
+        self._emitFusedRSWmmaAdd(module, wmma, elementIdx)
+        continue
       for vi in range(self.gwvw):
         sumIdx = self.ss.elementSumIdx[elementIdx] + vi - kw.states.c.startVgprValu
         module.add(VCvtBF16toFP32(dst=vgpr(self.tmpVgpr), src=vgpr(self.ss.elementDataRecv[elementIdx] + vi // 2),
@@ -4813,10 +4819,55 @@ class GlobalWriteBatchWriter:
     module.add(SCmpLtU32(src0=sgpr(curS), src1=sgpr(rankW + 1), comment="fused-RS: src < W?"))
     module.add(SCBranchSCC1(labelName=loopLabel.getLabelName(), comment="fused-RS: next source"))
     module.add(endLabel)
+    if wmma:
+      kw.vgprPool.checkIn(wmma[1])
+      kw.vgprPool.checkIn(wmma[0])
     kw.vgprPool.checkIn(addrV)
     kw.vgprPool.checkIn(laneV)
     for r in (g1, g0, srdSgpr, offSgpr, orgS, ldsS, nxtS, curS):
       kw.sgprPool.checkIn(r)
+
+  FUSED_RS_WMMA_B_BLOCKS = 4
+
+  def _emitFusedRSWmmaSetup(self, module: Module):
+    """GEMMRS_EXP wmmaadd: A = identity in the K < 16 half of v_wmma_f32_16x16x32_bf16's A (lanes q and
+    24 + q, VGPR q // 2, half q & 1 hold 1.0), and FUSED_RS_WMMA_B_BLOCKS 8-VGPR B blocks with VGPRs 4..7
+    (K >= 16) zero. Returns (identity VGPR, first B block VGPR)."""
+    kw = self.parentWriter
+    kernel = self.kernel
+    assert self.gwvw == 8 and kernel["WavefrontSize"] == 32
+    assert kernel["ProblemType"]["DestDataType"].isBFloat16() and kernel["ProblemType"]["ComputeDataType"].isSingle()
+    nB = self.FUSED_RS_WMMA_B_BLOCKS
+    ident = kw.vgprPool.checkOutAligned(8, 8, tag="fusedRS_wmmaIdentity")
+    blocks = kw.vgprPool.checkOutAligned(8 * nB, 8, tag="fusedRS_wmmaB")
+    oneS = kw.sgprPool.checkOut(1, tag="fusedRS_wmmaOne", preventOverflow=False)
+    module.add(self.getEdgeMovInstType()(EXEC(), -1, "fused-RS wmma: full exec"))
+    for r in range(8):
+      module.add(VMovB32(dst=vgpr(ident + r), src=0, comment="fused-RS wmma: identity A"))
+    for b in range(nB):
+      for r in range(4, 8):
+        module.add(VMovB32(dst=vgpr(blocks + 8 * b + r), src=0, comment="fused-RS wmma: B rows K >= 16"))
+    for half in range(2):
+      module.add(SMovB32(dst=sgpr(oneS), src=hex(0x3f80 << (16 * half)), comment="fused-RS wmma: bf16 1.0"))
+      for q in range(half, 8, 2):
+        for lane in (q, 24 + q):
+          module.add(VWritelaneB32(dst=vgpr(ident + q // 2), src0=sgpr(oneS), src1=lane,
+                                   comment="fused-RS wmma: A[%u][%u] = 1.0" % (q + 8 * (lane >= 16), q + 8 * (lane >= 16))))
+    kw.sgprPool.checkIn(oneS)
+    return ident, blocks
+
+  def _emitFusedRSWmmaAdd(self, module: Module, wmma, elementIdx):
+    """GEMMRS_EXP wmmaadd: element elementIdx's 8 FP32 values += its receive data (identity A times B)."""
+    kw = self.parentWriter
+    ident, blocks = wmma
+    sumIdx = self.ss.elementSumIdx[elementIdx]
+    assert sumIdx % 2 == 0
+    b = blocks + 8 * (elementIdx % self.FUSED_RS_WMMA_B_BLOCKS)
+    for r in range(4):
+      module.add(VMovB32(dst=vgpr(b + r), src=vgpr(self.ss.elementDataRecv[elementIdx] + r), comment="fused-RS wmma: B rows K < 16"))
+    acc = vgpr("ValuC+%u" % (sumIdx - kw.states.c.startVgprValu), 8)
+    module.add(MFMAInstruction(instType=InstType.INST_BF16, accType=InstType.INST_F32, variant=[16, 16, 32, 1], mfma1k=False,
+                               acc=acc, a=vgpr(ident, 8), b=vgpr(b, 8), acc2=acc, comment="fused-RS: += slot src"))
 
   def _emitFusedRSHandshake(self, module: Module):
     """Emit the FusedA2A=GemmRS handshake of the store pass being emitted.

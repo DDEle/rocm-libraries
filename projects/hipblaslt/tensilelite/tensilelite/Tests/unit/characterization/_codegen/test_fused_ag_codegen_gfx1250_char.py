@@ -70,13 +70,28 @@ def _check_enqueue(base, src, ck):
     loops = [i for i, ln in enumerate(window) if _code(ln).startswith("label_ag_enqueue_queue_loop")]
     back = [i for i, ln in enumerate(window) if "next queue" in ln and _code(ln).startswith("s_cbranch")]
     assert len(loops) == 1 and len(back) == 1 and loops[0] < back[0], f"{where}: one queue loop"
-    skip = _first(window, lambda ln: "no queue: nothing to enqueue" in ln)
+    gate = _first(window, lambda ln: "wave without a queue?" in ln)
+    assert "s[sgprFusedAGShares]" in window[gate] and gate < loops[0], f"{where}: wave gate {window[gate]!r}"
+    sources = [i for i, ln in enumerate(window) if _code(ln).startswith("label_ag_enqueue_source_loop")]
+    next_source = [i for i, ln in enumerate(window) if "next source" in ln and _code(ln).startswith("s_cbranch")]
+    assert len(sources) == 1 and len(next_source) == 1 and loops[0] < sources[0] < next_source[0] < back[0], (
+        f"{where}: one source loop inside the queue loop")
     atomics = [i for i, ln in enumerate(window) if _code(ln).startswith("global_atomic")]
-    assert loops[0] < skip < min(atomics), f"{where}: the queue-less skip is not before the cursor seed"
+    assert loops[0] < min(atomics) and not [i for i in atomics if sources[0] < i < next_source[0]], (
+        f"{where}: a cursor atomic outside the queue loop or inside the source loop")
+    for comment, opcode in (("rect_y = share's rows", "v_mov_b32"), ("ATOMIC DW3: 1 << (band * Q + i)", "v_lshlrev_b32")):
+        at = [i for i, ln in enumerate(window) if comment in ln]
+        assert len(at) == 1 and _code(window[at[0]]).startswith(opcode) and loops[0] < at[0] < sources[0], (
+            f"{where}: {comment!r} on lines {at}")
     missing = [c for c in _PACKET_CONSTANTS if c not in "\n".join(window)]
     assert not missing, f"{where}: missing {missing}"
-    masks = [ln for ln in window if "lanes holding a band" in ln and _code(ln).startswith("s_mov_b32 exec_lo")]
-    assert len(masks) == 2, f"{where}: COPY and ATOMIC stores"
+    reciprocals = [_code(ln).rsplit(", ", 2)[1] for ln in window[loops[0]:sources[0]]
+                   if _code(ln).startswith("s_cselect_b32")][-2:]
+    assert reciprocals == ["32768", "21846"], f"{where}: share reciprocals {reciprocals}"
+    masks = [i for i, ln in enumerate(window)
+             if "lanes holding a band" in ln and _code(ln).startswith("s_mov_b32 exec_lo")]
+    assert len(masks) == 2 and sources[0] < masks[0] and masks[1] < next_source[0], (
+        f"{where}: COPY and ATOMIC stores")
 
 
 def _check_wait(base, src, cluster_dim):
@@ -97,6 +112,13 @@ def _check_wait(base, src, cluster_dim):
     assert begin < queue < direct < in_place < remote < end, f"{where}: queue and DIRECT_READ tests"
     assert not [ln for ln in lines[direct + 1:in_place] if _code(ln).startswith(_MEMORY)], (
         f"{where}: the in-place read touches memory")
+
+    bits = _first(lines, lambda ln: "// fused-AG: band's share bits" in ln, begin)
+    first = _code(lines[bits - 1]).split(", ")
+    mask = _code(lines[bits]).split(", ")
+    assert remote < bits < end and first[0].startswith("s_mul_i32") and first[2] == "s[sgprFusedAGShares]" \
+        and mask[0].startswith("s_bfm_b32") and mask[1:] == ["s[sgprFusedAGShares]", first[0].split()[1]], (
+            f"{where}: {lines[bits - 1]!r}, {lines[bits]!r}")
 
     barrier = _first(lines, lambda ln: _BARRIER_COMMENT in ln, begin)
     assert remote < barrier < end and lines[barrier - 1].startswith("s_barrier_signal"), f"{where}: barrier"

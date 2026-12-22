@@ -1658,7 +1658,11 @@ def FusedRSWgRemap(writer, kernel):
     u = (WorkGroup0 >> log2(Cs)) + R*(WorkGroup1 >> log2(Ck)) under a cluster, else
     WorkGroup1*N0 + WorkGroup0. Also latches FusedCounterPtr, FusedTokenTiles = segBands and
     FusedNShard = segBands*MT1*Ck = N/W.
+
+    GEMMRS_EXP xorseq (W a power of two): o, b = q // segBands, q % segBands,
+    dst = myRank ^ k with k = 2, .., W-1, 1 for o = 0, .., W-2.
     """
+    xorseq = "xorseq" in os.environ.get("GEMMRS_EXP", "").split(",")
     cs, ck = kernel["ClusterDim"]
     cluster = clusterEnabled(kernel["ClusterDim"])
     log2cs, log2ck = int(log2(cs)), int(log2(ck))
@@ -1720,9 +1724,17 @@ def FusedRSWgRemap(writer, kernel):
     module.add(scalarUInt24DivideAndRemainder(
         qReg=sQ, dReg=sU, divReg=sR, rReg=sM, tmpVgprRes=tmpVgprRes, wavewidth=wavewidth))
     module.add(SSubU32(dst=sgpr(sX), src0=sgpr(sW), src1=1, comment="W-1"))
-    module.add(SMaxU32(dst=sgpr(sT), src0=sgpr(sX), src1=1, comment="max(W-1, 1)"))
-    module.add(scalarUInt24DivideAndRemainder(
-        qReg=sB, dReg=sQ, divReg=sT, rReg=sO, tmpVgprRes=tmpVgprRes, wavewidth=wavewidth))
+    if xorseq:
+        module.add(scalarUInt24DivideAndRemainder(
+            qReg=sO, dReg=sQ, divReg="FusedTokenTiles", rReg=sB, tmpVgprRes=tmpVgprRes, wavewidth=wavewidth))
+        module.add(SAddU32(dst=sgpr(sO), src0=sgpr(sO), src1=1, comment="o + 1"))
+        module.add(SCmpLtU32(src0=sgpr(sO), src1=sgpr(sX), comment="o + 1 < W-1?"))
+        module.add(SCSelectB32(dst=sgpr(sO), src0=sgpr(sO), src1=0, comment="(o+1) % (W-1)"))
+        module.add(SAddU32(dst=sgpr(sO), src0=sgpr(sO), src1=1, comment="k = (o+1) % (W-1) + 1"))
+    else:
+        module.add(SMaxU32(dst=sgpr(sT), src0=sgpr(sX), src1=1, comment="max(W-1, 1)"))
+        module.add(scalarUInt24DivideAndRemainder(
+            qReg=sB, dReg=sQ, divReg=sT, rReg=sO, tmpVgprRes=tmpVgprRes, wavewidth=wavewidth))
     writer.vgprPool.checkIn(tmpVgpr)
 
     module.add(SMulI32(dst=sgpr(sX), src0=sgpr(sX), src1=sgpr("FusedTokenTiles"),
@@ -1731,11 +1743,14 @@ def FusedRSWgRemap(writer, kernel):
                        comment="q - (W-1)*segBands"))
     module.add(SMulI32(dst=sgpr(sT), src0=sgpr(sRank), src1=sgpr("FusedTokenTiles"), comment="myRank*segBands"))
     module.add(SAddU32(dst=sgpr(sQ), src0=sgpr(sQ), src1=sgpr(sT), comment="own band"))
-    module.add(SAddU32(dst=sgpr(sO), src0=sgpr(sO), src1=sgpr(sRank), comment="myRank+o ..."))
-    module.add(SAddU32(dst=sgpr(sO), src0=sgpr(sO), src1=1, comment="... + 1"))
-    module.add(SSubU32(dst=sgpr(sT), src0=sgpr(sO), src1=sgpr(sW)))
-    module.add(SCmpGeU32(src0=sgpr(sO), src1=sgpr(sW)))
-    module.add(SCSelectB32(dst=sgpr(sO), src0=sgpr(sT), src1=sgpr(sO), comment="dst = (myRank+1+o) % W"))
+    if xorseq:
+        module.add(SXorB32(dst=sgpr(sO), src0=sgpr(sO), src1=sgpr(sRank), comment="dst = myRank ^ k"))
+    else:
+        module.add(SAddU32(dst=sgpr(sO), src0=sgpr(sO), src1=sgpr(sRank), comment="myRank+o ..."))
+        module.add(SAddU32(dst=sgpr(sO), src0=sgpr(sO), src1=1, comment="... + 1"))
+        module.add(SSubU32(dst=sgpr(sT), src0=sgpr(sO), src1=sgpr(sW)))
+        module.add(SCmpGeU32(src0=sgpr(sO), src1=sgpr(sW)))
+        module.add(SCSelectB32(dst=sgpr(sO), src0=sgpr(sT), src1=sgpr(sO), comment="dst = (myRank+1+o) % W"))
     module.add(SMulI32(dst=sgpr(sT), src0=sgpr(sO), src1=sgpr("FusedTokenTiles"), comment="dst*segBands"))
     module.add(SAddU32(dst=sgpr(sB), src0=sgpr(sB), src1=sgpr(sT), comment="PUSH band"))
     module.add(SMulI32(dst=sgpr(sX), src0=sgpr(sX), src1=sgpr(sR), comment="P = R*(W-1)*segBands"))

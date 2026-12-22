@@ -1,6 +1,7 @@
 # Copyright Advanced Micro Devices, Inc., or its affiliates.
 # SPDX-License-Identifier: MIT
-"""gfx1250 fused GEMM+RS PUSH order: the emitted remap executed for every work-group, default and GEMMRS_EXP=xorseq."""
+"""gfx1250 fused GEMM+RS PUSH order: the emitted remap executed for every work-group, default and GEMMRS_EXP=xorseq;
+with bandq, the queue of every COPY and the outbound count."""
 
 import re
 
@@ -49,12 +50,16 @@ def _run(insts, rank, world, **named):
     lo, hi = map(int, re.fullmatch(r"s\[(\d+):(\d+)\]", insts[0][1][0]).groups())
     reg = {f"s{lo}": rank, f"s{hi}": world, "exec_lo": _M32}
     reg.update({f"s[sgpr{k}]": v for k, v in named.items()})
+    return _execute(insts[1:], reg)
+
+
+def _execute(insts, reg):
     scc = False
 
     def val(tok):
         return reg[tok] if tok in reg else int(tok, 0) & _M32
 
-    for op, ops in insts[1:]:
+    for op, ops in insts:
         d, s = ops[0], ops[1:]
         if op.startswith("s_load"):
             continue
@@ -109,3 +114,61 @@ def test_fused_rs_gfx1250_push_order(cluster_dim, exp, monkeypatch):
                         want = (dst, m * cs + wg0 % cs, band * ck + wg1 % ck)
                         got = tuple(reg[f"s[sgpr{r}]"] for r in ("FusedRSDst", "WorkGroup0", "WorkGroup1"))
                         assert got == want, f"{base}: W={world} rank={rank} segBands={seg_bands} wg=({wg0}, {wg1})"
+
+
+_BANDQ = "GEMMRS_EXP bandq: "
+# One of each per emitted COPY / outbound SDMA ATOMIC.
+_COPY = "fused-RS COPY: srcBase = D + src offset"
+_OUTBOUND = "outbound counter lo = peer_flagPtr[my_rank]"
+
+
+def _queue_blocks(src):
+    """{comment: (opcode, operands)} of every COPY's queue choice, in emission order."""
+    blocks = []
+    for ln in src.splitlines():
+        code, _, comment = (p.strip() for p in ln.partition("//"))
+        if comment.startswith(_BANDQ):
+            if comment == _BANDQ + "FusedW":
+                blocks.append([])
+            op, _, ops = code.partition(" ")
+            blocks[-1].append((comment[len(_BANDQ):], op, [o.strip() for o in ops.split(",")]))
+    return blocks
+
+
+@pytest.mark.parametrize("cluster_dim", [None, (2, 2)])
+def test_fused_rs_gfx1250_band_queues(cluster_dim, monkeypatch):
+    for base, src, _err in _emit(monkeypatch, "xorseq,bandq", cluster_dim):
+        assert_assembles(src, base)
+        blocks = _queue_blocks(src)
+        assert blocks and len(blocks) == src.count(_COPY), base
+        for block in blocks:
+            by_comment = {c: ops for c, _op, ops in block}
+            world_reg = by_comment["FusedW"][0]
+            rank_reg = by_comment["k = dst ^ myRank"][2]
+            band_reg = by_comment["b = band - dst * segBands"][1]
+            insts = [(op, ops) for _c, op, ops in block]
+            for world, seg_bands in ((2, 2), (4, 2), (8, 1), (8, 2), (8, 5), (8, 32)):
+                for rank in range(world):
+                    issued = []
+                    for dst, b in _owners("xorseq", rank, world, seg_bands):
+                        reg = _execute(insts, {
+                            world_reg: world, rank_reg: rank, band_reg: dst * seg_bands + b,
+                            "s[sgprFusedRSDst]": dst, "s[sgprFusedTokenTiles]": seg_bands})
+                        queue, rem = divmod(reg["s[sgprFusedPeerGroupPtr]"], 48)
+                        assert rem == 0 and queue != rank and queue < world, f"{base}: queue {queue} rem {rem}"
+                        issued.append((dst, queue))
+                    cross = [q for dst, q in issued if dst != rank ^ 1]
+                    want = [rank ^ k for k in range(2, world)]
+                    assert cross == [want[i % len(want)] for i in range(len(cross))], f"{base}: W={world} rank={rank}"
+                    assert {q for dst, q in issued if dst == rank ^ 1} == {rank ^ 1}, f"{base}: same-card queue"
+
+
+@pytest.mark.parametrize("cluster_dim", [None, (2, 2)])
+def test_fused_rs_gfx1250_band_queues_outbound(cluster_dim, monkeypatch):
+    for base, src, _err in _emit(monkeypatch, "xorseq,bandq", cluster_dim):
+        copies = src.count(_COPY)
+        assert src.count(_OUTBOUND) == copies > 0, base
+        assert src.count("cursor pair byte offset = queue * 16") == 2 * copies, f"{base}: a cursor of another queue"
+        assert "cursor pair byte offset = dst_rank * 16" not in src, base
+        assert "old2 = atomic_inc(counter2[dst_rank])" not in src, f"{base}: per-owner tail election"
+        assert src.count("outbound target = (W - 1) * segBands") == src.count("outbound target = W - 1") > 0, base

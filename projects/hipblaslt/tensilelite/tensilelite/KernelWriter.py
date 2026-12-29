@@ -50,6 +50,7 @@ from .ir import BranchInstruction, BufferLoadB128, BufferLoadB192, BufferLoadB32
   SLongBranchPositive, VFmaMixF32, VMadMixF32, VMovB32, VAndB32, VCmpEQU32, VCndMaskB32, VMovB64, VNop, VReadfirstlaneB32, TensorLoadToLds, TensorStoreFromLds, SCMovB32, SCMovB64, t16
 from .ir import SSchedulingFence
 from .ir import set_active_version as _set_active_ir_version
+from .Components.FusedRSHideRead import emitHideReadExit, emitHideReadGap, emitHideReadSetup, hideReadEnabled
 from rocisa.register import RegisterPool
 from rocisa.enum import RegisterType, DataTypeEnum, HighBitSel
 
@@ -681,6 +682,8 @@ class StateValues:
     self.fusedRSTallyLabel = None
     # GemmRS: (FusedMyRank/FusedW pair, FusedRSRecvDelta pair) from the RECV wait.
     self.fusedRSRecvSgprs = None
+    # GemmRS GEMMRS_EXP earlyload: Components.FusedRSHideRead.HideReadRegs while the main loop is emitted.
+    self.hideRead = None
 
     self.preloadGuard = []
     self.tmpvgpr = {}
@@ -6612,6 +6615,9 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
                                      preLoopLocalReadDrainEmitted):
         module.add(SWaitCnt(dscnt=0, vlcnt=-1, vscnt=-1,
                             comment="complete one-time pre-loop local reads"))
+      hideRead = hideReadEnabled(kernel)
+      if hideRead:
+        module.add(emitHideReadSetup(self, kernel))
       module.add(self.openLoop(kernel, tensorParametersA, tensorParametersB, self.states.unrollIdx, beginLabelOnly=False, nta=nta, ntb=ntb))
 
       loop = Module("loopBody")
@@ -6693,6 +6699,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
           finalLoop = lc == loopCopies - 1
           if lc == 1 and kernel["ProblemType"]["FusedA2A"] == "A2AGemm" and not kernel["SuppressNoLoadLoop"]:
             loop.add(self.a2aSecondCopyLabel(kernel, nta, ntb))
+          if hideRead:
+            loop.add(emitHideReadGap(self, kernel, lc))
           loop.add(self._loopBody( kernel, tensorParametersA, tensorParametersB, pack, packPre, lc, loopCopies, finalLoop, isDTVGRSecondBuf=isDTVGRSecondBuf, nta=nta, ntb=ntb ))
           if self.states.numItersPLR == 0 and not finalLoop:
             # swap LDS read buffer
@@ -6705,6 +6713,8 @@ class KernelWriter(PersistentKernelState, StreamKKernelState, metaclass=abc.ABCM
         # on by a WMMA of the same trip (an exposed s_wait_dscnt), as in the no-load loop.
         moveIntoNoDsSpread(loop)
       module.add(loop)
+      if hideRead:
+        module.add(emitHideReadExit(self, kernel))
       module.add(self.a2aNextSegment(kernel, tensorParametersA, tensorParametersB,
                                      stepBack=kernel["PrefetchGlobalRead"] >= 2,
                                      targetLabel=self.a2aLoopLabel(kernel, "LoopBegin", nta, ntb),

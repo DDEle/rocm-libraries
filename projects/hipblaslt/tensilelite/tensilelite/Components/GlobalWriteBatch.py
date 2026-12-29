@@ -57,6 +57,7 @@ from ..Common.Utilities import storeCachelineAlignEnabled  # also imported from 
 from .Subtile import SubtileModTileStore
 from .Subtile.SubtileScaleEmit import isModSlot, modTileDim, modTileDistance, modTileRequire
 from ..Component import GlobalWriteComponents
+from .FusedRSHideRead import hideReadWaitsInLoop
 from ..Component import Component
 from ..SolutionStructs import Solution
 from ..Activation import ActivationModule
@@ -342,6 +343,18 @@ def fusedRSSlotBytes(module, dst, x, name):
                      comment="fused-RS: %s * segN * M (lo)" % name))
   module.add(SLShiftLeftB64(dst=sgpr(dst, 2), src=sgpr(dst, 2), shiftHex=1, comment="fused-RS: in bytes"))
 
+def fusedRSWmmaIdentityOnes(module, kw, ident, note):
+  """bf16 1.0 on the diagonal of the K < 16 half of v_wmma_f32_16x16x32_bf16's A at the zeroed 8 VGPRs ident:
+  lanes q and 24 + q, VGPR q // 2, half q & 1."""
+  oneS = kw.sgprPool.checkOut(1, tag="fusedRS_wmmaOne", preventOverflow=False)
+  for half in range(2):
+    module.add(SMovB32(dst=sgpr(oneS), src=hex(0x3f80 << (16 * half)), comment=note + "bf16 1.0"))
+    for q in range(half, 8, 2):
+      for lane in (q, 24 + q):
+        module.add(VWritelaneB32(dst=vgpr(ident + q // 2), src0=sgpr(oneS), src1=lane,
+                                 comment=note + "A[%u][%u] = 1.0" % (q + 8 * (lane >= 16), q + 8 * (lane >= 16))))
+  kw.sgprPool.checkIn(oneS)
+
 def fusedRSOtherSourcesExec(module, tmp, rankW):
   """EXEC = ((1 << W) - 1) & ~(1 << myRank), one lane per other source; rankW = (FusedMyRank, FusedW)."""
   module.add(SBfmB32(dst=sgpr(tmp), src0=sgpr(rankW + 1), src1=0, comment="fused-RS: (1 << W) - 1"))
@@ -413,7 +426,7 @@ def emitFusedRSRecvWait(module, kw):
                       comment="fused-RS: FusedRSRecvDelta (hi)"))
   module.add(SCmpEQU32(src0=sgpr(rankW + 1), src1=1, comment="fused-RS: W == 1?"))
   module.add(SCBranchSCC1(labelName=endLabel.getLabelName(), comment="fused-RS: W == 1 -> nothing to receive"))
-  if gemmrsExp("nowait") or gemmrsExp("skipwait"):
+  if gemmrsExp("nowait") or gemmrsExp("skipwait") or hideReadWaitsInLoop(kw.states.kernel):
     module.add(endLabel)
     kw.sgprPool.checkIn(tmp)
     kw.sgprPool.checkIn(flagBase)
@@ -919,7 +932,7 @@ class GlobalWriteBatchWriter:
     assert self._checkAtomicPreconditions()
     module = Module(self.moduleName)
     self._prolog(module)
-    if self.ss.fusedRSRecv and not (gemmrsExp("nowait") or gemmrsExp("noadd")):
+    if self.ss.fusedRSRecv and not (gemmrsExp("nowait") or gemmrsExp("noadd") or hideReadWaitsInLoop(self.kernel)):
       if gemmrsExp("tdmrecv") and self._fusedRSRecvTdmFits():
         self._emitFusedRSRecvAddTdm(module)
       else:
@@ -4840,20 +4853,13 @@ class GlobalWriteBatchWriter:
     nB = self.FUSED_RS_WMMA_B_BLOCKS
     ident = kw.vgprPool.checkOutAligned(8, 8, tag="fusedRS_wmmaIdentity")
     blocks = kw.vgprPool.checkOutAligned(8 * nB, 8, tag="fusedRS_wmmaB")
-    oneS = kw.sgprPool.checkOut(1, tag="fusedRS_wmmaOne", preventOverflow=False)
     module.add(self.getEdgeMovInstType()(EXEC(), -1, "fused-RS wmma: full exec"))
     for r in range(8):
       module.add(VMovB32(dst=vgpr(ident + r), src=0, comment="fused-RS wmma: identity A"))
     for b in range(nB):
       for r in range(4, 8):
         module.add(VMovB32(dst=vgpr(blocks + 8 * b + r), src=0, comment="fused-RS wmma: B rows K >= 16"))
-    for half in range(2):
-      module.add(SMovB32(dst=sgpr(oneS), src=hex(0x3f80 << (16 * half)), comment="fused-RS wmma: bf16 1.0"))
-      for q in range(half, 8, 2):
-        for lane in (q, 24 + q):
-          module.add(VWritelaneB32(dst=vgpr(ident + q // 2), src0=sgpr(oneS), src1=lane,
-                                   comment="fused-RS wmma: A[%u][%u] = 1.0" % (q + 8 * (lane >= 16), q + 8 * (lane >= 16))))
-    kw.sgprPool.checkIn(oneS)
+    fusedRSWmmaIdentityOnes(module, kw, ident, "fused-RS wmma: ")
     return ident, blocks
 
   def _emitFusedRSWmmaAdd(self, module: Module, wmma, elementIdx):
